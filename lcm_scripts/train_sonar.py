@@ -39,7 +39,7 @@ from checkpoint_utils import (
 
 
 def stream_sentences(num_sentences=20000):
-    ds = load_dataset("ParamTh/BhashaSetu", split="train", streaming=True)
+    ds = load_dataset("ParamTh/BhashaSetu-2", split="train", streaming=True)
     cnt = 0
     for row in ds:
         text = row.get("marathi", "")

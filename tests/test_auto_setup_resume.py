@@ -55,7 +55,7 @@ def mt_record(*, epochs=3, epochs_run=3, seed=42, data_seed=42, fraction=0.25,
             "noise_levels": [0.0, 0.1, 0.2],
             "entropy_model": "patching_scratch/entropy_model_bilingual.pt",
             "encoder": "blt",
-            "test_examples": 1000,
+            "test_examples": 3000,
         },
         "metrics": {"epochs_run": epochs_run},
         "info": {"mode": "fixed", "stop_reason": "reached the --epochs cap of %d" % epochs},
@@ -504,7 +504,7 @@ def test_the_plan_trains_a_shared_concept_space_and_three_mt_grids(checkout):
         assert f"--encoder {enc} " in out
     # Every MT cell is scored on the same fixed test split.
     mt_lines = [ln for ln in out.splitlines() if "train_lcm_blt_mt.py" in ln]
-    assert mt_lines and all("--test_examples 1000" in ln for ln in mt_lines)
+    assert mt_lines and all("--test_examples 3000" in ln for ln in mt_lines)
     # The next-sentence "baselines" are not in the MT benchmark any more.
     assert "--models bpe_transformer " in out
     assert "sonar_lcm" not in out.split("bench:baselines", 1)[1].split("\n", 2)[1]

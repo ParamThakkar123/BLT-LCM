@@ -54,7 +54,7 @@ def train_base_lcm(args):
     # Load real Marathi data from BhashaSetu
     from datasets import load_dataset
 
-    ds = load_dataset("ParamTh/BhashaSetu", split="train", streaming=True)
+    ds = load_dataset("ParamTh/BhashaSetu-2", split="train", streaming=True)
     marathi_texts = []
     for row in ds:
         text = row.get("marathi", "")

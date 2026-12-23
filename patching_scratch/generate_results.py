@@ -70,7 +70,7 @@ def compute_statistics(results):
     be = np.array(all_boundary_entropies)
 
     stats = {
-        "dataset": "ParamTh/BhashaSetu (Marathi)",
+        "dataset": "ParamTh/BhashaSetu-2 (Marathi)",
         "num_sentences": num_sentences,
         "threshold": results[0]["threshold_used"],
         "total_bytes": sum(all_num_bytes),

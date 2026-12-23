@@ -138,9 +138,10 @@ BENCH_MODELS=(bpe_transformer)
 # blt = the method; bpe = the controlled BPE twin; sonar = SONAR-LCM (real
 # SONAR, needs the apptainer image, see SONAR_RUN).
 read -r -a MT_ENCODERS <<< "${MT_ENCODERS:-blt bpe sonar}"
-# One fixed test set for every system and fraction (split_bhashasetu_pairs).
-TEST_EXAMPLES=${TEST_EXAMPLES:-1000}
-DEV_EXAMPLES=${DEV_EXAMPLES:-1000}
+# One fixed test set for every system and fraction: BhashaSetu's official
+# human-translated test (3,000) and validation (2,000) splits, used whole.
+TEST_EXAMPLES=${TEST_EXAMPLES:-3000}
+DEV_EXAMPLES=${DEV_EXAMPLES:-2000}
 DATA_SEED=${DATA_SEED:-42}
 MAX_OOM_RETRIES=${MAX_OOM_RETRIES:-3}
 STOP_ON_FAIL=${STOP_ON_FAIL:-0}

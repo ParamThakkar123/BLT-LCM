@@ -1230,7 +1230,7 @@ def main():
     # ---- Load dataset (streaming to avoid downloading entire 7.8GB) ----
     print("Loading BhashaSetu dataset from HuggingFace (streaming)...")
 
-    ds = load_dataset("ParamTh/BhashaSetu", split="train", streaming=True)
+    ds = load_dataset("ParamTh/BhashaSetu-2", split="train", streaming=True)
     marathi_texts = []  # name kept; holds every --text_cols column, interleaved
     for row in tqdm(ds, desc="Loading dataset", unit="rows", total=args.num_sentences):
         for col in args.text_cols:

@@ -87,6 +87,28 @@ def test_no_training_pair_shares_a_sentence_with_dev_or_test():
     assert s.removed_overlap > 0
 
 
+def test_official_dev_and_test_splits_are_used_whole_and_in_order():
+    dev = [{"english": f"dev {i}", "marathi": f"देव {i}"} for i in range(5)]
+    # The first test row duplicates a training target: that pair must go.
+    test = [{"english": "held out", "marathi": "मराठी वाक्य 3"}] + [
+        {"english": f"test {i}", "marathi": f"चाचणी {i}"} for i in range(6)
+    ]
+    s = split_bhashasetu_pairs(
+        1.0, rows=_rows(), dev_rows=dev, test_rows=test, seed=7,
+        src_col="english", tgt_col="marathi",
+    )
+    assert [e.source for e in s.test] == [r["english"] for r in test]
+    assert [e.source for e in s.dev] == [r["english"] for r in dev]
+    assert s.pool_size == 300  # nothing carved out of train
+    assert not any(e.target == "मराठी वाक्य 3" for e in s.train)
+    assert s.removed_overlap == 2  # rows 3 and 153 share that target
+    capped = split_bhashasetu_pairs(
+        0.5, rows=_rows(), dev_rows=dev, test_rows=test, seed=7,
+        test_examples=3, dev_examples=2, src_col="english", tgt_col="marathi",
+    )
+    assert capped.test == s.test[:3] and capped.dev == s.dev[:2]
+
+
 def test_max_train_caps_training_pairs():
     assert len(_split(1.0, max_train=10).train) <= 10
 

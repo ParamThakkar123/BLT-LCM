@@ -35,7 +35,7 @@ from checkpoint_utils import (
 
 
 def prepare_data(is_test=False, max_sent_per_doc=20):
-    ds = load_dataset("ParamTh/BhashaSetu", split="train")
+    ds = load_dataset("ParamTh/BhashaSetu-2", split="train")
     total = len(ds)
     if is_test:
         test_start = int(total * 0.8)  # last 20%

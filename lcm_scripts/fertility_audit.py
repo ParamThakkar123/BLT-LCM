@@ -177,11 +177,11 @@ def _generate_corpus_from_bhashasetu(path: str, num_sentences: int) -> list:
 
     logger.info(
         "Corpus file not found; generating %d Marathi sentences from "
-        "ParamTh/BhashaSetu (one-time, cached to %s)…",
+        "ParamTh/BhashaSetu-2 (one-time, cached to %s)…",
         num_sentences,
         path,
     )
-    ds = load_dataset("ParamTh/BhashaSetu", split="train", streaming=True)
+    ds = load_dataset("ParamTh/BhashaSetu-2", split="train", streaming=True)
     collected = []
     for row in ds:
         text = (row.get("marathi") or "").strip()
@@ -351,7 +351,7 @@ logger.info("Computing fertility statistics per class…")
 compute_t0 = time.time()
 results = {
     "study": "Fertility audit by morpheme class",
-    "corpus": "ParamTh/BhashaSetu (Marathi)",
+    "corpus": "ParamTh/BhashaSetu-2 (Marathi)",
     "num_sentences": len(sentences),
     "total_words": total_words,
     "total_morphemes": total_morphemes,

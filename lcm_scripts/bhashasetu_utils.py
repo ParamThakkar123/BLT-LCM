@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Optional, Sequence
 
 
-DEFAULT_DATASET = "ParamTh/BhashaSetu"
+DEFAULT_DATASET = "ParamTh/BhashaSetu-2"
 DEFAULT_FRACTIONS = (0.25, 0.50, 0.80)
 DEFAULT_NOISE_LEVELS = (0.0, 0.10, 0.20)
 
@@ -209,61 +209,79 @@ def split_bhashasetu_pairs(
     dataset_name: str = DEFAULT_DATASET,
     split: str = "train",
     seed: int = 42,
-    test_examples: int = 1000,
-    dev_examples: int = 1000,
+    test_examples: Optional[int] = None,
+    dev_examples: Optional[int] = None,
     max_train: Optional[int] = None,
     src_col: Optional[str] = None,
     tgt_col: Optional[str] = None,
     rows=None,
+    dev_rows=None,
+    test_rows=None,
+    official_splits: bool = True,
 ) -> ParallelSplit:
-    """Deterministic, leakage-free split of a parallel corpus.
+    """Deterministic, leakage-free train/dev/test split.
 
-    The whole corpus is shuffled once with ``seed``; the last
-    ``test_examples`` rows are the test set, the ``dev_examples`` before them
-    the dev set, and the rest is the training pool. Any training pair whose
-    source OR target string (whitespace/case-normalised) also occurs in dev or
-    test is dropped: BhashaSetu contains duplicate sentences, and an exact
-    duplicate of a test reference in training is test leakage.
+    By default dev and test are BhashaSetu's official human-translated
+    ``validation`` (2,000) and ``test`` (3,000) splits, in dataset order;
+    ``dev_examples`` / ``test_examples`` keep only their first N rows (None =
+    all). Training data is a ``seed``-shuffled ``fraction`` of the ``train``
+    split, so a larger fraction is a strict superset of a smaller one.
 
-    ``rows`` lets tests pass an in-memory list of dict rows instead of loading
-    the Hugging Face dataset.
+    Any training pair whose source OR target string (whitespace/case
+    normalised) occurs in dev or test is dropped: an exact duplicate of a test
+    reference in training is test leakage.
+
+    ``official_splits=False`` instead carves dev and test from the end of the
+    shuffled training split (``test_examples``/``dev_examples`` then default
+    to 1000). ``rows`` / ``dev_rows`` / ``test_rows`` let tests pass in-memory
+    dict rows instead of loading the Hugging Face dataset; ``rows`` without
+    the other two implies the carved layout.
     """
 
     if not 0 < fraction <= 1:
         raise ValueError("fraction must be in (0, 1]")
+
+    def convert(seq):
+        return [ex for r in seq if (ex := row_to_example(r, src_col, tgt_col)) is not None]
+
     if rows is None:
         from datasets import load_dataset
 
         ds = load_dataset(dataset_name, split=split)
-        order = list(range(len(ds)))
-        random.Random(seed).shuffle(order)
+        n_rows = len(ds)
 
         def fetch(idx):
-            return [
-                ex
-                for row in ds.select(idx)
-                if (ex := row_to_example(row, src_col, tgt_col)) is not None
-            ]
+            return convert(ds.select(idx))
+
+        if official_splits:
+            dev_rows = load_dataset(dataset_name, split="validation")
+            test_rows = load_dataset(dataset_name, split="test")
     else:
         rows = list(rows)
-        order = list(range(len(rows)))
-        random.Random(seed).shuffle(order)
+        n_rows = len(rows)
 
         def fetch(idx):
-            return [
-                ex
-                for i in idx
-                if (ex := row_to_example(rows[i], src_col, tgt_col)) is not None
-            ]
+            return convert(rows[i] for i in idx)
 
-    held = test_examples + dev_examples
-    if len(order) <= held:
-        raise ValueError(
-            f"corpus has {len(order)} rows; need more than test+dev={held}"
-        )
-    test = fetch(order[len(order) - test_examples :])
-    dev = fetch(order[len(order) - held : len(order) - test_examples])
-    pool_idx = order[: len(order) - held]
+        official_splits = dev_rows is not None and test_rows is not None
+
+    order = list(range(n_rows))
+    random.Random(seed).shuffle(order)
+
+    if official_splits:
+        dev = convert(dev_rows)[:dev_examples]
+        test = convert(test_rows)[:test_examples]
+        pool_idx = order
+    else:
+        n_test = 1000 if test_examples is None else test_examples
+        n_dev = 1000 if dev_examples is None else dev_examples
+        held = n_test + n_dev
+        if n_rows <= held:
+            raise ValueError(f"corpus has {n_rows} rows; need more than test+dev={held}")
+        test = fetch(order[n_rows - n_test :])
+        dev = fetch(order[n_rows - held : n_rows - n_test])
+        pool_idx = order[: n_rows - held]
+
     take = max(1, int(len(pool_idx) * fraction))
     if max_train is not None:
         take = min(take, max_train)

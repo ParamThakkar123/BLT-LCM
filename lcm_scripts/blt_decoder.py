@@ -1214,8 +1214,8 @@ if __name__ == "__main__":
         help="Corpus split seed. Must equal train_lcm_blt_mt.py's --data_seed so "
         "the concept space never trains on the MT test set.",
     )
-    parser.add_argument("--test_examples", type=int, default=1000)
-    parser.add_argument("--dev_examples", type=int, default=1000)
+    parser.add_argument("--test_examples", type=int, default=None, help="Official test rows to use (default: all 3,000).")
+    parser.add_argument("--dev_examples", type=int, default=None, help="Official validation rows to use (default: all 2,000).")
     parser.add_argument(
         "--val_sentences",
         type=int,

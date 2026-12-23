@@ -28,7 +28,7 @@ from lcm_scripts.checkpoint_utils import ResumableJsonl, config_fingerprint
 from lcm_scripts.device_utils import report_cpu_only
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--dataset", default="ParamTh/BhashaSetu")
+parser.add_argument("--dataset", default="ParamTh/BhashaSetu-2")
 parser.add_argument("--split", default="train")
 parser.add_argument("--num_sentences", type=int, default=50000)
 parser.add_argument("--out", default="marathi_sentences.json")

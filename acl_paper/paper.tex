@@ -134,7 +134,7 @@ We use the MSE Base-LCM architecture \citep{barrault2024lcm} (pre-net, 12 Transf
 \label{sec:setup}
 
 \paragraph{Data.}
-We use the BhashaSetu English--Marathi parallel corpus \citep{bhashasetu} (\pending[: size] pairs). After a seeded shuffle we hold out 1{,}000 pairs for test and 1{,}000 for development; training pairs whose English or Marathi side appears in either held-out set are removed (\pending[: N] pairs). Training sets are the first 25\%, 50\% and 80\% of the remaining pool, so smaller sets are subsets of larger ones, and every system and fraction is scored on the same test set. The concept spaces are trained once, on 300k pairs from the same pool.
+We use the BhashaSetu English--Marathi corpus \citep{bhashasetu}. Its training split (6.93M pairs) is mostly mined, filtered parallel text; its validation (2{,}000) and test (3{,}000) splits are human translations, and we use them whole as our development and test sets. Training pairs whose English or Marathi side appears in either held-out set are removed (\pending[: N] pairs). Training sets are the first 25\%, 50\% and 80\% of the seeded-shuffled training split, so smaller sets are subsets of larger ones, and every system and fraction is scored on the same test set. The concept spaces are trained once, on 300k pairs from the same pool.
 
 \paragraph{Systems.}
 \textbf{\blt{}} is described above. \textbf{\twin{}} replaces the entropy model and byte encoder with a 16k SentencePiece BPE model \citep{kudo2018sentencepiece} trained on the same English and Marathi text, a token embedding and one Transformer layer, and keeps the latent Transformer, pooling, decoder, losses, LCM, data and selection rule. It isolates the effect of input units. \textbf{SONAR-LCM} uses the released SONAR text encoder and decoder \citep{duquenne2023sonar} with the same LCM; it reflects large-scale pretraining and is a reference point rather than a controlled comparison. \textbf{BPE-Transformer} is a subword encoder--decoder Transformer \citep{vaswani2017attention} trained on the same pairs. For each concept encoder we also report a \textbf{direct} ablation that decodes the English concept straight into Marathi with no LCM, which measures what the LCM adds.
@@ -164,7 +164,7 @@ SONAR direct    & \nr & \nr & \nr & \nr & \nr & \nr \\
 \blt{} direct   & \nr & \nr & \nr & \nr & \nr & \nr \\
 \bottomrule
 \end{tabular}
-\caption{English$\rightarrow$Marathi translation on the fixed BhashaSetu test set (1{,}000 sentences), mean $\pm$ s.d.\ over three seeds. ``Direct'' decodes the English concept without the LCM. $^\dagger$: significantly different from \twin{} (paired bootstrap, $p<0.05$). BLEU and TER are in Appendix~\ref{app:full}.}
+\caption{English$\rightarrow$Marathi translation on the human-translated BhashaSetu test set (3{,}000 sentences), mean $\pm$ s.d.\ over three seeds. ``Direct'' decodes the English concept without the LCM. $^\dagger$: significantly different from \twin{} (paired bootstrap, $p<0.05$). BLEU and TER are in Appendix~\ref{app:full}.}
 \label{tab:main}
 \end{table*}
 
@@ -250,7 +250,7 @@ We introduced \blt{}, a byte-patch concept encoder for Large Concept Models, and
 
 \textbf{Gold morphology.} The alignment study and the fertility classes rely on an unsupervised morphological analyzer, whose errors propagate into both. Words for which its analysis does not reproduce the surface form are excluded from the gold set.
 
-\textbf{Evaluation.} Test references come from the same corpus as training data, so the test set is in-domain. Automatic metrics, including COMET, are less reliable for Marathi than for high-resource languages, and we performed no human evaluation. The noise model is synthetic character substitution and does not represent real user errors.
+\textbf{Evaluation.} Training data is mostly mined and automatically filtered, while the test set is human-translated; we do not separate the effect of this domain and quality shift. Automatic metrics, including COMET, are less reliable for Marathi than for high-resource languages, and we performed no human evaluation. The noise model is synthetic character substitution and does not represent real user errors.
 
 \textbf{Theory.} The fertility argument is a heuristic under stated assumptions, and we test only one of its consequences.
 

@@ -167,10 +167,11 @@ def main():
     parser.add_argument(
         "--test_examples",
         type=int,
-        default=1000,
-        help="Size of the fixed test set. Must match every other system's.",
+        default=None,
+        help="Official test rows to use (default: all 3,000). Must match "
+        "every other system's.",
     )
-    parser.add_argument("--dev_examples", type=int, default=1000)
+    parser.add_argument("--dev_examples", type=int, default=None, help="Official validation rows to use (default: all 2,000).")
     parser.add_argument(
         "--contrastive_weight",
         type=float,

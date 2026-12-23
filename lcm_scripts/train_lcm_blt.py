@@ -50,7 +50,7 @@ from checkpoint_utils import (
 
 
 def prepare_data(num_docs=500, max_sent_per_doc=20, fraction=1.0):
-    ds = load_dataset("ParamTh/BhashaSetu", split="train")
+    ds = load_dataset("ParamTh/BhashaSetu-2", split="train")
     total = len(ds)
     num_to_select = int(total * fraction)
     ds = ds.shuffle(seed=42).select(range(num_to_select))

@@ -42,7 +42,7 @@ print("=" * 80)
 
 print("\n1. CORPUS OVERVIEW")
 print("-" * 80)
-print(f"  Dataset          : ParamTh/BhashaSetu (Marathi)")
+print(f"  Dataset          : ParamTh/BhashaSetu-2 (Marathi)")
 print(f"  Sentences         : {N:,}")
 print(f"  Total bytes       : {total_bytes:,}")
 print(f"  Bytes/sentence    : mean={mean_bl:.2f}, median={median_bl}, std={std_bl:.2f}")

@@ -263,8 +263,8 @@ def main():
         "with every other system.",
     )
     p.add_argument("--data_seed", type=int, default=42)
-    p.add_argument("--test_examples", type=int, default=1000)
-    p.add_argument("--dev_examples", type=int, default=1000)
+    p.add_argument("--test_examples", type=int, default=None, help="Official test rows to use (default: all 3,000).")
+    p.add_argument("--dev_examples", type=int, default=None, help="Official validation rows to use (default: all 2,000).")
     p.add_argument("--src_col", default="english")
     p.add_argument("--tgt_col", default="marathi")
     p.add_argument("--out_dir", default="runs/bpe_transformer")
