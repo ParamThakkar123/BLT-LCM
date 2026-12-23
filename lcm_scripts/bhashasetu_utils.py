@@ -180,6 +180,114 @@ def load_bhashasetu_pairs(
     return pairs
 
 
+@dataclass(frozen=True)
+class ParallelSplit:
+    """Train / dev / test parallel data with a test set shared by every run.
+
+    ``test`` and ``dev`` depend only on ``(dataset, split, seed, test_examples,
+    dev_examples)`` -- never on ``fraction`` -- so every system and every data
+    fraction is scored on exactly the same sentences. ``train`` is the first
+    ``fraction`` of the remaining pool, so a larger fraction is a strict
+    superset of a smaller one (the data-efficiency curve then measures more
+    data, not different data).
+    """
+
+    train: list
+    dev: list
+    test: list
+    pool_size: int
+    removed_overlap: int
+
+
+def _norm_key(text: str) -> str:
+    return " ".join(text.split()).casefold()
+
+
+def split_bhashasetu_pairs(
+    fraction: float = 1.0,
+    *,
+    dataset_name: str = DEFAULT_DATASET,
+    split: str = "train",
+    seed: int = 42,
+    test_examples: int = 1000,
+    dev_examples: int = 1000,
+    max_train: Optional[int] = None,
+    src_col: Optional[str] = None,
+    tgt_col: Optional[str] = None,
+    rows=None,
+) -> ParallelSplit:
+    """Deterministic, leakage-free split of a parallel corpus.
+
+    The whole corpus is shuffled once with ``seed``; the last
+    ``test_examples`` rows are the test set, the ``dev_examples`` before them
+    the dev set, and the rest is the training pool. Any training pair whose
+    source OR target string (whitespace/case-normalised) also occurs in dev or
+    test is dropped: BhashaSetu contains duplicate sentences, and an exact
+    duplicate of a test reference in training is test leakage.
+
+    ``rows`` lets tests pass an in-memory list of dict rows instead of loading
+    the Hugging Face dataset.
+    """
+
+    if not 0 < fraction <= 1:
+        raise ValueError("fraction must be in (0, 1]")
+    if rows is None:
+        from datasets import load_dataset
+
+        ds = load_dataset(dataset_name, split=split)
+        order = list(range(len(ds)))
+        random.Random(seed).shuffle(order)
+
+        def fetch(idx):
+            return [
+                ex
+                for row in ds.select(idx)
+                if (ex := row_to_example(row, src_col, tgt_col)) is not None
+            ]
+    else:
+        rows = list(rows)
+        order = list(range(len(rows)))
+        random.Random(seed).shuffle(order)
+
+        def fetch(idx):
+            return [
+                ex
+                for i in idx
+                if (ex := row_to_example(rows[i], src_col, tgt_col)) is not None
+            ]
+
+    held = test_examples + dev_examples
+    if len(order) <= held:
+        raise ValueError(
+            f"corpus has {len(order)} rows; need more than test+dev={held}"
+        )
+    test = fetch(order[len(order) - test_examples :])
+    dev = fetch(order[len(order) - held : len(order) - test_examples])
+    pool_idx = order[: len(order) - held]
+    take = max(1, int(len(pool_idx) * fraction))
+    if max_train is not None:
+        take = min(take, max_train)
+    candidates = fetch(pool_idx[:take])
+
+    held_keys = set()
+    for ex in test + dev:
+        held_keys.add(_norm_key(ex.source))
+        held_keys.add(_norm_key(ex.target))
+    train = [
+        ex
+        for ex in candidates
+        if _norm_key(ex.source) not in held_keys
+        and _norm_key(ex.target) not in held_keys
+    ]
+    return ParallelSplit(
+        train=train,
+        dev=dev,
+        test=test,
+        pool_size=len(pool_idx),
+        removed_overlap=len(candidates) - len(train),
+    )
+
+
 def load_bhashasetu_documents(
     dataset_name: str = DEFAULT_DATASET,
     split: str = "train",

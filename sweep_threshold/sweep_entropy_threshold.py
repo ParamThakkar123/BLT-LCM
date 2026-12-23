@@ -1,4 +1,9 @@
-"""
+"""LEGACY -- superseded by morpheme_alignment/patch_alignment_eval.py.
+This script scores a corpus byte-bigram entropy table, not the trained
+ByteEntropyModel that BLT-LCM patches with, against gold that includes word
+boundaries, with a many-to-one +-3-byte match. Its numbers do not describe
+the paper's patcher; do not report them.
+
 Entropy threshold sweep script.
 
 Sweeps τ ∈ {0.5, 1.0, 1.5, 2.0, 2.5} over the full 50K Marathi sentence

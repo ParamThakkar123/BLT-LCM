@@ -1,5 +1,11 @@
 """Train/evaluate a BPE-embedding + BaseLCM baseline on BhashaSetu.
 
+NOT AN MT BASELINE. This is Marathi next-sentence prediction with
+nearest-neighbour retrieval decoding -- a different task from EN->MR
+translation, so its scores cannot sit in the MT table. The concept-level MT
+comparisons run through train_lcm_blt_mt.py on the shared fixed split:
+``--encoder sonar`` (SONAR-LCM) and ``--encoder bpe`` (the BPE twin).
+
 This baseline mirrors the SONAR-LCM experiment, but replaces SONAR sentence
 embeddings with sentence vectors built from a learned SentencePiece BPE embedding
 lookup. Documents are modeled as sequences of sentence embeddings; BaseLCM learns

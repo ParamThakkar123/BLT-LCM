@@ -2,11 +2,30 @@
 BLT Decoder: reconstructs UTF-8 byte sequences from BLT sentence embeddings.
 
 The BLT encoder (ByteEntropyModel + entropy-based patching) compresses a
-sentence into a single 256-dim vector via mean-pooled patch hidden states.
-This decoder reverses that process using a Transformer with cross-attention
-to the projected embedding, autoregressively generating byte tokens.
+sentence into a single concept vector. This decoder reverses that process using
+a Transformer with cross-attention to the projected concept, autoregressively
+generating byte tokens.
 
 Training uses teacher-forced cross-entropy against the original byte sequence.
+
+Posterior collapse. A strong autoregressive byte decoder can drive the
+teacher-forced loss down while ignoring the concept entirely -- it becomes an
+unconditional Marathi byte LM. The first published decoder did exactly that:
+it "reconstructed" every sentence as unrelated generic Marathi, which capped
+EN->MR translation at chrF++ ~9 regardless of the LCM. Two defences, both on
+by default:
+
+  * ``memory_slots``: the concept is expanded into K cross-attention memory
+    slots instead of one, so the decoder has more to attend to than a single
+    vector (the concept itself is unchanged -- still one vector for the LCM);
+  * ``input_dropout``: a fraction of teacher-forced input bytes is replaced by
+    a MASK token, so the byte prefix alone cannot predict the next byte and the
+    decoder has to read the concept.
+
+Collapse is measured, not assumed: every epoch reports held-out reconstruction
+chrF++ and the "concept gap" -- the held-out loss with the true concept versus
+with concepts shuffled across the batch. A gap near zero means the decoder is
+not using the concept. See ``recon_eval.py``.
 """
 
 import math
@@ -36,6 +55,46 @@ from run_blt_patching import (
 PAD = 0
 BOS = 1
 EOT = 2
+MASK = 3  # reserved special id (ids 0-3 are specials; bytes start at OFFSET=4)
+
+# Target languages a bilingual decoder can be asked to generate. The language
+# is a learned embedding added at every target position -- the analogue of
+# SONAR's target-language token -- so one decoder renders a (language-agnostic)
+# concept into whichever language is requested.
+LANGS = {"eng": 0, "mar": 1}
+DEFAULT_TARGET_LANG = "mar"
+
+
+def lang_ids(lang, batch: int, device) -> Optional[torch.Tensor]:
+    """``lang`` (name, id, or per-row tensor/list) -> LongTensor [batch]."""
+    if lang is None:
+        return None
+    if isinstance(lang, torch.Tensor):
+        return lang.to(device=device, dtype=torch.long).reshape(batch)
+    if isinstance(lang, (list, tuple)):
+        return torch.tensor(
+            [LANGS[x] if isinstance(x, str) else int(x) for x in lang],
+            dtype=torch.long,
+            device=device,
+        )
+    idx = LANGS[lang] if isinstance(lang, str) else int(lang)
+    return torch.full((batch,), idx, dtype=torch.long, device=device)
+
+
+def apply_input_dropout(
+    inp: torch.Tensor, p: float, generator: Optional[torch.Generator] = None
+) -> torch.Tensor:
+    """Replace a fraction ``p`` of teacher-forced input bytes with MASK.
+
+    Position 0 (BOS) and padding are never masked. Returns a new tensor; the
+    targets are untouched, so the decoder must still predict every real byte.
+    """
+    if p <= 0:
+        return inp
+    probs = torch.rand(inp.shape, device=inp.device, generator=generator)
+    maskable = inp != PAD
+    maskable[:, 0] = False
+    return torch.where(maskable & (probs < p), torch.full_like(inp, MASK), inp)
 
 
 class BLTDecoder(nn.Module):
@@ -61,19 +120,33 @@ class BLTDecoder(nn.Module):
         vocab_size: int = VOCAB_SIZE,
         max_decode_len: int = 512,
         dropout: float = 0.1,
+        memory_slots: int = 1,
+        n_langs: int = 0,
     ):
         super().__init__()
+        if memory_slots < 1:
+            raise ValueError("memory_slots must be >= 1")
         self.embed_dim = embed_dim
         self.dec_dim = dec_dim
         self.vocab_size = vocab_size
         self.max_decode_len = max_decode_len
+        self.memory_slots = memory_slots
+        # 0 = monolingual decoder (old checkpoints); >0 adds a target-language
+        # embedding, see LANGS.
+        self.n_langs = n_langs
+        self.lang_emb = nn.Embedding(n_langs, dec_dim) if n_langs > 0 else None
 
+        # With memory_slots=1 this is exactly the original projection, so old
+        # checkpoints (which predate the option) load unchanged.
         self.embedding_proj = nn.Sequential(
             nn.LayerNorm(embed_dim),
             nn.Linear(embed_dim, dec_dim),
             nn.GELU(),
-            nn.Linear(dec_dim, dec_dim),
+            nn.Linear(dec_dim, dec_dim * memory_slots),
         )
+        if memory_slots > 1:
+            # Distinguishes the slots, so they are not K copies of one key.
+            self.slot_emb = nn.Parameter(torch.randn(memory_slots, dec_dim) * 0.02)
 
         self.tok_emb = nn.Embedding(vocab_size, dec_dim, padding_idx=PAD)
         self.pos_emb = nn.Embedding(max_decode_len, dec_dim)
@@ -96,6 +169,7 @@ class BLTDecoder(nn.Module):
         embeddings: torch.Tensor,
         tgt_tokens: torch.Tensor,
         tgt_padding_mask: Optional[torch.Tensor] = None,
+        lang=None,
     ) -> torch.Tensor:
         """Teacher-forced forward pass.
 
@@ -116,10 +190,13 @@ class BLTDecoder(nn.Module):
         B, T = tgt_tokens.shape
         device = tgt_tokens.device
 
-        memory = self.embedding_proj(embeddings).unsqueeze(1)  # [B, 1, dec_dim]
+        memory = self.memory(embeddings)  # [B, K, dec_dim]
 
         positions = torch.arange(T, device=device).unsqueeze(0)
         tgt = self.tok_emb(tgt_tokens) + self.pos_emb(positions)
+        lvec = self._lang_vec(lang, B, device)
+        if lvec is not None:
+            tgt = tgt + lvec
 
         tgt_mask = torch.triu(
             torch.ones(T, T, dtype=torch.bool, device=device), diagonal=1
@@ -134,6 +211,30 @@ class BLTDecoder(nn.Module):
 
         logits = self.output_head(self.output_norm(out))
         return logits
+
+    def _lang_vec(self, lang, batch: int, device) -> Optional[torch.Tensor]:
+        """Target-language embedding [B, 1, dec_dim], or None if monolingual.
+
+        A bilingual decoder asked for no language defaults to Marathi, the
+        output language of every translation path in this repository.
+        """
+        if self.lang_emb is None:
+            if lang is not None and lang != DEFAULT_TARGET_LANG:
+                raise ValueError(
+                    f"this decoder is monolingual (n_langs=0); cannot target {lang!r}"
+                )
+            return None
+        ids = lang_ids(DEFAULT_TARGET_LANG if lang is None else lang, batch, device)
+        return self.lang_emb(ids).unsqueeze(1)
+
+    def memory(self, embeddings: torch.Tensor) -> torch.Tensor:
+        """Concept [B, embed_dim] -> cross-attention memory [B, K, dec_dim]."""
+        mem = self.embedding_proj(embeddings).view(
+            embeddings.shape[0], self.memory_slots, self.dec_dim
+        )
+        if self.memory_slots > 1:
+            mem = mem + self.slot_emb
+        return mem
 
     # -- incremental decoding ---------------------------------------------- #
 
@@ -158,8 +259,8 @@ class BLTDecoder(nn.Module):
     def _project_memory(self, memory: torch.Tensor):
         """Per-layer cross-attention K/V for the (fixed) memory, computed once.
 
-        The memory is a single projected concept vector and never changes
-        across decoding steps, so re-projecting it every step in every layer is
+        The memory is derived from the concept and never changes across
+        decoding steps, so re-projecting it every step in every layer is
         pure waste.
         """
         cache = []
@@ -235,6 +336,7 @@ class BLTDecoder(nn.Module):
         embeddings: torch.Tensor,
         max_len: Optional[int] = None,
         temperature: float = 1.0,
+        lang=None,
     ) -> List[str]:
         """Greedy autoregressive decoding from embeddings to text.
 
@@ -261,9 +363,12 @@ class BLTDecoder(nn.Module):
         if B == 0:
             return []
 
-        memory = self.embedding_proj(embeddings).unsqueeze(1)
+        memory = self.memory(embeddings)
+        lvec = self._lang_vec(lang, B, device)
         if not self._supports_incremental():
-            return self._decode_reference(memory, B, device, max_len, temperature)
+            return self._decode_reference(
+                memory, B, device, max_len, temperature, lvec
+            )
 
         mem_kv = self._project_memory(memory)
         # The cache spans BOS plus every token that may be generated.
@@ -288,6 +393,8 @@ class BLTDecoder(nn.Module):
         for step in range(max_len):
             pos = torch.full((1, 1), step, dtype=torch.long, device=device)
             x = self.tok_emb(cur) + self.pos_emb(pos)
+            if lvec is not None:
+                x = x + lvec
             out = self._decode_step(x, step, self_kv, mem_kv)
             logits = self.output_head(self.output_norm(out[:, -1, :]))
 
@@ -328,7 +435,7 @@ class BLTDecoder(nn.Module):
         return out
 
     @torch.inference_mode()
-    def _decode_reference(self, memory, B, device, max_len, temperature):
+    def _decode_reference(self, memory, B, device, max_len, temperature, lvec=None):
         """Full-prefix decoding: correct for any layer configuration, but O(L^2).
 
         Kept as the fallback for decoders whose layers do not match what the
@@ -342,6 +449,8 @@ class BLTDecoder(nn.Module):
             T = cur_tokens.shape[1]
             positions = torch.arange(T, device=device).unsqueeze(0)
             tgt = self.tok_emb(cur_tokens) + self.pos_emb(positions)
+            if lvec is not None:
+                tgt = tgt + lvec
             tgt_mask = torch.triu(
                 torch.ones(T, T, dtype=torch.bool, device=device), diagonal=1
             )
@@ -426,13 +535,17 @@ class SentenceReconDataset(torch.utils.data.Dataset):
     through the loader instead of being recomputed every epoch.
     """
 
-    def __init__(self, sentences: list[str], max_byte_len: int = 512):
+    def __init__(self, sentences: list[str], max_byte_len: int = 512, tokenize=None):
+        # ``tokenize`` is the ENCODER's tokenizer (bytes for BLT, BPE ids for
+        # the BPE twin); the decoder always predicts bytes.
+        tokenize = tokenize or text_to_byte_tokens
         self.items = []
         for sent in sentences:
-            tokens = text_to_byte_tokens(sent)[:max_byte_len]
-            if len(tokens) == 0:
+            dec = text_to_byte_tokens(sent)[:max_byte_len]
+            if len(dec) == 0:
                 continue
-            self.items.append((tokens, [BOS] + tokens, tokens + [EOT]))
+            enc = tokenize(sent)[:max_byte_len]
+            self.items.append((enc, [BOS] + dec, dec + [EOT]))
         self.patch_specs: Optional[list] = None
 
     @property
@@ -476,6 +589,81 @@ def collate_sentences(batch):
     return list(token_lists), inp_tensor, tgt_tensor, pad_mask, list(specs)
 
 
+class ParallelConceptDataset(torch.utils.data.Dataset):
+    """English/Marathi pairs for bilingual concept-space training.
+
+    Each item carries, for both sides, the encoder's tokens and the decoder's
+    teacher-forced byte (input, target) pair. Patch specs (BLT only) are
+    attached once for the source and target encoder tokens.
+    """
+
+    def __init__(self, pairs, tokenize, max_byte_len: int = 512):
+        self.items = []
+        for src, tgt in pairs:
+            ds = text_to_byte_tokens(src)[:max_byte_len]
+            dt = text_to_byte_tokens(tgt)[:max_byte_len]
+            if not ds or not dt:
+                continue
+            # Encoder tokens are capped like the decoder's bytes; a BPE
+            # sequence is never longer than its byte sequence, so for the BPE
+            # twin this only ever trims what the bytes would have trimmed.
+            es, et = tokenize(src)[:max_byte_len], tokenize(tgt)[:max_byte_len]
+            self.items.append(
+                (es, et, [BOS] + ds, ds + [EOT], [BOS] + dt, dt + [EOT])
+            )
+        self.src_specs: Optional[list] = None
+        self.tgt_specs: Optional[list] = None
+
+    @property
+    def src_tokens(self):
+        return [it[0] for it in self.items]
+
+    @property
+    def tgt_tokens(self):
+        return [it[1] for it in self.items]
+
+    def attach_patch_specs(self, src_specs, tgt_specs):
+        if len(src_specs) != len(self.items) or len(tgt_specs) != len(self.items):
+            raise ValueError("patch spec count does not match dataset size")
+        self.src_specs, self.tgt_specs = src_specs, tgt_specs
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, idx):
+        es, et, si, st, ti, tt = self.items[idx]
+        return (
+            es, et, si, st, ti, tt,
+            self.src_specs[idx] if self.src_specs is not None else None,
+            self.tgt_specs[idx] if self.tgt_specs is not None else None,
+        )
+
+
+def _pad_pairs(inputs, targets):
+    B = len(inputs)
+    T = max(len(t) for t in inputs)
+    inp = torch.full((B, T), PAD, dtype=torch.long)
+    tgt = torch.full((B, T), -100, dtype=torch.long)
+    for i in range(B):
+        L = len(inputs[i])
+        inp[i, :L] = torch.tensor(inputs[i], dtype=torch.long)
+        tgt[i, :L] = torch.tensor(targets[i], dtype=torch.long)
+    return inp, tgt
+
+
+def collate_parallel(batch):
+    es, et, si, st, ti, tt, sspec, tspec = zip(*batch)
+    src_inp, src_tgt = _pad_pairs(si, st)
+    tgt_inp, tgt_tgt = _pad_pairs(ti, tt)
+    return list(es), list(et), src_inp, src_tgt, tgt_inp, tgt_tgt, list(sspec), list(tspec)
+
+
+def _ce(decoder, logits, tgt):
+    return F.cross_entropy(
+        logits.reshape(-1, decoder.vocab_size), tgt.reshape(-1), ignore_index=-100
+    )
+
+
 def train_decoder(
     decoder: BLTDecoder,
     blt_loader,
@@ -501,8 +689,43 @@ def train_decoder(
     plot_formats: Sequence[str] = ("png",),
     budget: Optional[EpochBudget] = None,
     recorder: Any = None,
+    input_dropout: float = 0.0,
+    val_sentences: Optional[Sequence[str]] = None,
+    val_decode: int = 200,
+    pairs: Optional[Sequence[tuple]] = None,
+    val_pairs: Optional[Sequence[tuple]] = None,
+    src_lang: str = "eng",
+    tgt_lang: str = "mar",
+    w_src_recon: float = 1.0,
+    w_translate: float = 1.0,
+    w_align: float = 1.0,
+    align_temperature: float = 0.05,
 ):
     """Jointly train the cross-attention pooler and the byte decoder.
+
+    **Bilingual mode** (``pairs`` given, the default from the CLI). Each batch
+    of (English, Marathi) pairs is encoded on both sides and trained with
+
+      * target reconstruction  CE(dec(z_mr, lang=mar), mr)
+      * source reconstruction  w_src_recon * CE(dec(z_en, lang=eng), en)
+      * translation            w_translate * CE(dec(z_en, lang=mar), mr)
+      * alignment              w_align * InfoNCE(z_en, z_mr)
+
+    -- the SONAR recipe (auto-encoding + translation + embedding alignment),
+    on raw bytes. The first concept space was trained on Marathi alone, so an
+    English sentence landed in a region of concept space the decoder had never
+    seen and the LCM had no shared space to translate in. Checkpoints are then
+    selected by the mean of held-out Marathi reconstruction chrF++ and
+    held-out English->Marathi cross-lingual chrF++ (``val_pairs``).
+
+    **Monolingual mode** (``sentences`` only) is the original Marathi-only
+    autoencoder, kept for the next-sentence LCM variant and old configs.
+
+    ``input_dropout`` masks that fraction of teacher-forced input bytes (see
+    :func:`apply_input_dropout`). With ``val_sentences``, every epoch runs the
+    held-out reconstruction check from ``recon_eval`` and the best checkpoint
+    is chosen by held-out reconstruction chrF++ rather than by training loss
+    -- training loss is exactly the number that hid the collapse.
 
     This is a BLT-style local autoencoder objective: the concept vector must be
     sufficient to reconstruct the original bytes. The byte backbone (and the
@@ -515,6 +738,9 @@ def train_decoder(
     """
     import time
 
+    # Imported here: recon_eval imports this module's token constants.
+    from recon_eval import evaluate_reconstruction, format_report, safe_print
+
     amp_device = "cuda" if str(device).startswith("cuda") else "cpu"
     if amp and amp_device != "cuda":
         print("  [amp] no CUDA device; running in fp32")
@@ -523,16 +749,33 @@ def train_decoder(
     # A teacher-forced sequence is [BOS] + up to max_byte_len bytes, so it must
     # fit within the decoder's position-embedding table.
     max_byte_len = min(max_byte_len, decoder.max_decode_len - 1)
-    dataset = SentenceReconDataset(sentences, max_byte_len=max_byte_len)
+    from concept_losses import info_nce
 
+    bilingual = pairs is not None
+    tokenize = getattr(blt_loader, "tokenize", text_to_byte_tokens)
+    if bilingual and decoder.n_langs < 2:
+        raise ValueError("bilingual training needs a decoder built with n_langs >= 2")
     # Patch boundaries come from the FROZEN entropy model and fixed text, so
     # they are identical on every epoch and every step. Computing them once here
     # takes the entropy model out of the training loop entirely.
     t0 = time.time()
-    print(f"Precomputing patch boundaries for {len(dataset)} sentences...")
-    dataset.attach_patch_specs(
-        blt_loader.compute_patch_specs(dataset.token_lists, threshold=threshold)
-    )
+    if bilingual:
+        dataset = ParallelConceptDataset(pairs, tokenize, max_byte_len=max_byte_len)
+        print(f"Precomputing patch boundaries for {len(dataset)} pairs (both sides)...")
+        dataset.attach_patch_specs(
+            blt_loader.compute_patch_specs(dataset.src_tokens, threshold=threshold),
+            blt_loader.compute_patch_specs(dataset.tgt_tokens, threshold=threshold),
+        )
+        collate = collate_parallel
+    else:
+        dataset = SentenceReconDataset(
+            sentences, max_byte_len=max_byte_len, tokenize=tokenize
+        )
+        print(f"Precomputing patch boundaries for {len(dataset)} sentences...")
+        dataset.attach_patch_specs(
+            blt_loader.compute_patch_specs(dataset.token_lists, threshold=threshold)
+        )
+        collate = collate_sentences
     print(f"  done in {time.time() - t0:.1f}s")
 
     loader = ResumableLoader(
@@ -540,9 +783,14 @@ def train_decoder(
         batch_size=batch_size,
         seed=seed,
         shuffle=True,
-        collate_fn=collate_sentences,
+        collate_fn=collate,
     )
-    print(f"Training on {len(dataset)} sentences (pooler {'ON' if train_pooler else 'frozen'})")
+    print(
+        f"Training on {len(dataset)} {'pairs' if bilingual else 'sentences'} "
+        f"(pooler {'ON' if train_pooler else 'frozen'})"
+    )
+    if bilingual and val_pairs:
+        val_sentences = [t for _, t in val_pairs]
 
     decoder = decoder.to(device)
 
@@ -592,7 +840,10 @@ def train_decoder(
         loss_label="Byte cross-entropy",
     )
 
+    # "best_loss" is the selection score (lower is better): the training loss,
+    # or the negated held-out chrF++ when validation sentences are given.
     best_loss = rp.best_score if rp.best_score is not None else float("inf")
+    last_val = best_val = None
     global_step = rp.global_step
     if rp.resumed:
         print(
@@ -615,33 +866,59 @@ def train_decoder(
         start = time.time()
 
         skip = rp.batches_to_skip(epoch)
-        for step, (batch_tokens, inp, tgt, _pad_mask, specs) in loader.epoch(
-            epoch, skip=skip
-        ):
-            inp = inp.to(device, non_blocking=True)
-            tgt = tgt.to(device, non_blocking=True)
-
+        for step, batch in loader.epoch(epoch, skip=skip):
             # Re-encode concepts in-graph so the pooler receives gradients, as a
             # single batched forward. Boundaries were precomputed above, so the
             # frozen entropy model never runs here.
             # bf16 needs no GradScaler, and cross_entropy is autocast-promoted
             # back to fp32, so the loss stays numerically well behaved.
-            with torch.autocast(
-                device_type=amp_device, dtype=torch.bfloat16, enabled=amp
-            ):
-                emb = blt_loader.encode_tokens_differentiable(
-                    batch_tokens, threshold=threshold, patch_specs=specs
-                )  # [B, dim]
-
-                # No tgt_padding_mask: `inp` is right-padded and the decoder's
-                # mask is causal, so real positions never see the padding, and
-                # padded positions are excluded from the loss by ignore_index.
-                # Passing it would force a dense [B * heads, T, T] merged mask
-                # per layer and disable the fused attention kernel.
-                logits = decoder(emb, inp)
-                loss = F.cross_entropy(
-                    logits.view(-1, decoder.vocab_size), tgt.view(-1), ignore_index=-100
-                )
+            # No tgt_padding_mask anywhere: inputs are right-padded and the
+            # decoder's mask is causal, so real positions never see padding and
+            # padded positions are excluded from the loss by ignore_index.
+            if bilingual:
+                (es, et, s_inp, s_tgt, t_inp, t_tgt, sspec, tspec) = batch
+                s_inp, s_tgt = s_inp.to(device), s_tgt.to(device)
+                t_inp, t_tgt = t_inp.to(device), t_tgt.to(device)
+                B = len(es)
+                with torch.autocast(
+                    device_type=amp_device, dtype=torch.bfloat16, enabled=amp
+                ):
+                    # One encoder forward over both languages.
+                    z = blt_loader.encode_tokens_differentiable(
+                        es + et, threshold=threshold, patch_specs=sspec + tspec
+                    )
+                    z_src, z_tgt = z[:B], z[B:]
+                    t_in = apply_input_dropout(t_inp, input_dropout)
+                    loss = _ce(decoder, decoder(z_tgt, t_in, lang=tgt_lang), t_tgt)
+                    if w_src_recon > 0:
+                        s_in = apply_input_dropout(s_inp, input_dropout)
+                        loss = loss + w_src_recon * _ce(
+                            decoder, decoder(z_src, s_in, lang=src_lang), s_tgt
+                        )
+                    if w_translate > 0:
+                        loss = loss + w_translate * _ce(
+                            decoder, decoder(z_src, t_in, lang=tgt_lang), t_tgt
+                        )
+                if w_align > 0:
+                    loss = loss + w_align * info_nce(
+                        z_src.float(), z_tgt.float(), align_temperature
+                    )
+            else:
+                batch_tokens, inp, tgt, _pad_mask, specs = batch
+                inp = inp.to(device, non_blocking=True)
+                tgt = tgt.to(device, non_blocking=True)
+                with torch.autocast(
+                    device_type=amp_device, dtype=torch.bfloat16, enabled=amp
+                ):
+                    emb = blt_loader.encode_tokens_differentiable(
+                        batch_tokens, threshold=threshold, patch_specs=specs
+                    )  # [B, dim]
+                    logits = decoder(
+                        emb,
+                        apply_input_dropout(inp, input_dropout),
+                        lang=tgt_lang if decoder.n_langs else None,
+                    )
+                    loss = _ce(decoder, logits, tgt)
 
             optimizer.zero_grad()
             loss.backward()
@@ -685,16 +962,86 @@ def train_decoder(
             f"Avg Loss: {avg_loss:.4f} | Time: {elapsed:.1f}s"
         )
         budget.observe(epoch, avg_loss)
-        # Teacher-forced cross-entropy over bytes, so exp(loss) is the
-        # per-byte perplexity -- the quantity the reconstruction quality
-        # actually tracks.
+
+        val = None
+        if val_sentences:
+            val = evaluate_reconstruction(
+                decoder,
+                blt_loader,
+                val_sentences,
+                threshold=threshold,
+                batch_size=max(batch_size, 32),
+                max_byte_len=max_byte_len,
+                n_decode=val_decode,
+                device=device,
+                lang=tgt_lang if decoder.n_langs else None,
+            )
+            safe_print(format_report(val, prefix=f"  [recon e{epoch + 1}]"))
+            if bilingual and val_pairs:
+                from recon_eval import evaluate_crosslingual
+
+                xl = evaluate_crosslingual(
+                    decoder,
+                    blt_loader,
+                    [s for s, _ in val_pairs],
+                    [t for _, t in val_pairs],
+                    tgt_lang=tgt_lang,
+                    threshold=threshold,
+                    batch_size=max(batch_size, 32),
+                    max_byte_len=max_byte_len,
+                    n_decode=val_decode,
+                    device=device,
+                )
+                val["xling_chrF++"] = xl["xling_chrF++"]
+                val["retrieval_acc"] = xl["retrieval_acc"]
+                safe_print(
+                    f"  [xling e{epoch + 1}] EN->MR direct chrF++ "
+                    f"{xl['xling_chrF++']:.2f} | retrieval@{xl['retrieval_batch']} "
+                    f"{xl['retrieval_acc']:.1%}"
+                )
+                for smp in xl["samples"][:3]:
+                    safe_print(f"  [xling e{epoch + 1}]   ref: {smp['reference'][:100]}")
+                    safe_print(f"  [xling e{epoch + 1}]   hyp: {smp['hypothesis'][:100]}")
+            last_val = val
+
+        # Teacher-forced cross-entropy over bytes. With input dropout this is
+        # the loss on MASKED inputs, so it is not comparable across dropout
+        # settings; the held-out numbers below are (they use clean inputs).
         history.log_epoch(
             epoch + 1,
             avg_loss,
+            val_loss=val["val_ce"] if val else None,
             seconds=elapsed,
             lr=scheduler.get_last_lr()[0],
             byte_perplexity=math.exp(min(avg_loss, 20.0)),
+            **(
+                {
+                    "recon_chrf": val["recon_chrF++"],
+                    "recon_bleu": val["recon_BLEU"],
+                    "shuffled_ce": val["shuffled_ce"],
+                    "concept_gap": val["concept_gap"],
+                    **(
+                        {
+                            "xling_chrf": val["xling_chrF++"],
+                            "retrieval_acc": val["retrieval_acc"],
+                        }
+                        if "xling_chrF++" in val
+                        else {}
+                    ),
+                }
+                if val
+                else {}
+            ),
         )
+        # Lower is better for the stored score. Selecting on held-out chrF++
+        # (negated) when there is a validation set; training loss otherwise.
+        # Bilingual: the mean of Marathi reconstruction and EN->MR direct
+        # chrF++, since the LCM's predicted concepts must both be decodable
+        # (reconstruction) and live in the shared space (cross-lingual).
+        if val and "xling_chrF++" in val:
+            epoch_score = -0.5 * (val["recon_chrF++"] + val["xling_chrF++"])
+        else:
+            epoch_score = -val["recon_chrF++"] if val else avg_loss
         # End-of-epoch snapshot goes into the rolling `_last` checkpoint only.
         # No per-epoch `_epoch{N}` files: the run keeps exactly two checkpoints,
         # `_last` (the resume target) and `_best`.
@@ -710,8 +1057,9 @@ def train_decoder(
         )
         print(f"  [checkpoint] epoch {epoch + 1} -> {ckpt.last_path}", flush=True)
 
-        if avg_loss < best_loss:
-            best_loss = avg_loss
+        if epoch_score < best_loss:
+            best_loss = epoch_score
+            best_val = last_val
             if save_path:
                 # `save_path` keeps the standalone decoder format that
                 # `load_decoder` and every eval script expect; the resumable
@@ -728,6 +1076,8 @@ def train_decoder(
                             "n_heads": decoder.decoder.layers[0].self_attn.num_heads,
                             "vocab_size": decoder.vocab_size,
                             "max_decode_len": decoder.max_decode_len,
+                            "memory_slots": decoder.memory_slots,
+                            "n_langs": decoder.n_langs,
                         },
                     },
                     save_path,
@@ -750,11 +1100,44 @@ def train_decoder(
             byte_perplexity=(
                 math.exp(min(budget.best, 20.0)) if budget.best is not None else None
             ),
+            **(
+                {
+                    "val_recon_chrF++": best_val["recon_chrF++"],
+                    "val_recon_BLEU": best_val["recon_BLEU"],
+                    "val_recon_exact": best_val["recon_exact"],
+                    "val_ce": best_val["val_ce"],
+                    "val_shuffled_ce": best_val["shuffled_ce"],
+                    "val_concept_gap": best_val["concept_gap"],
+                    **(
+                        {
+                            "val_xling_chrF++": best_val["xling_chrF++"],
+                            "val_retrieval_acc": best_val["retrieval_acc"],
+                        }
+                        if "xling_chrF++" in best_val
+                        else {}
+                    ),
+                }
+                if best_val
+                else {}
+            ),
         )
         recorder.add_info(
             sentences=len(dataset),
+            bilingual=bilingual,
+            encoder=getattr(blt_loader, "kind", "blt"),
+            w_src_recon=w_src_recon if bilingual else None,
+            w_translate=w_translate if bilingual else None,
+            w_align=w_align if bilingual else None,
             train_pooler=train_pooler,
             threshold=threshold,
+            input_dropout=input_dropout,
+            memory_slots=decoder.memory_slots,
+            val_sentences=len(val_sentences) if val_sentences else 0,
+            selection=(
+                "mean(val_recon_chrF++, val_xling_chrF++)"
+                if bilingual and val_pairs
+                else ("val_recon_chrF++" if val_sentences else "train_loss")
+            ),
             decoder_parameters=sum(p.numel() for p in decoder.parameters()),
             **budget.as_dict(),
         )
@@ -775,6 +1158,9 @@ def load_decoder(checkpoint_path: str, device: str = "cpu") -> BLTDecoder:
         n_heads=cfg.get("n_heads", 8),
         vocab_size=cfg.get("vocab_size", VOCAB_SIZE),
         max_decode_len=cfg.get("max_decode_len", 512),
+        # Checkpoints from before the option have one slot.
+        memory_slots=cfg.get("memory_slots", 1),
+        n_langs=cfg.get("n_langs", 0),
     ).to(device)
     decoder.load_state_dict(ckpt["model_state_dict"])
     decoder.eval()
@@ -790,12 +1176,97 @@ if __name__ == "__main__":
         type=str,
         default="patching_scratch/entropy_model_marathi.pt",
     )
-    parser.add_argument("--num_sentences", type=int, default=10000)
+    parser.add_argument(
+        "--num_sentences",
+        type=int,
+        default=10000,
+        help="Training pairs (bilingual) or sentences (--mode marathi), taken "
+        "from the start of the leakage-free training pool of "
+        "bhashasetu_utils.split_bhashasetu_pairs -- never from its dev/test sets.",
+    )
+    parser.add_argument(
+        "--mode",
+        choices=["bilingual", "marathi"],
+        default="bilingual",
+        help="bilingual (default): shared English/Marathi concept space trained "
+        "with reconstruction + translation + InfoNCE alignment. marathi: the "
+        "original Marathi-only autoencoder (next-sentence LCM variant).",
+    )
+    parser.add_argument(
+        "--encoder",
+        choices=["blt", "bpe"],
+        default="blt",
+        help="blt: entropy-patched bytes (the method). bpe: the controlled BPE "
+        "twin -- same stack and training, SentencePiece tokens in.",
+    )
+    parser.add_argument("--bpe_model", default="lcm_models/bpe_twin/spm.model")
+    parser.add_argument("--bpe_vocab_size", type=int, default=16000)
+    parser.add_argument("--src_col", default="english")
+    parser.add_argument("--tgt_col", default="marathi")
+    parser.add_argument("--w_src_recon", type=float, default=1.0)
+    parser.add_argument("--w_translate", type=float, default=1.0)
+    parser.add_argument("--w_align", type=float, default=1.0)
+    parser.add_argument("--align_temperature", type=float, default=0.05)
+    parser.add_argument(
+        "--data_seed",
+        type=int,
+        default=42,
+        help="Corpus split seed. Must equal train_lcm_blt_mt.py's --data_seed so "
+        "the concept space never trains on the MT test set.",
+    )
+    parser.add_argument("--test_examples", type=int, default=1000)
+    parser.add_argument("--dev_examples", type=int, default=1000)
+    parser.add_argument(
+        "--val_sentences",
+        type=int,
+        default=1000,
+        help="Held-out dev pairs/sentences (from the split's dev set, disjoint "
+        "from training and from the test set) for the per-epoch reconstruction "
+        "and cross-lingual checks. 0 disables them and falls back to selecting "
+        "the checkpoint by training loss -- not recommended, that is what hid "
+        "the collapse of the first decoder.",
+    )
+    parser.add_argument(
+        "--val_decode",
+        type=int,
+        default=200,
+        help="How many held-out sentences to greedily decode each epoch for "
+        "reconstruction chrF++ (the teacher-forced losses use all of them).",
+    )
+    parser.add_argument(
+        "--memory_slots",
+        type=int,
+        default=8,
+        help="Cross-attention memory slots the concept is expanded into. 1 "
+        "reproduces the original (collapsed) decoder.",
+    )
+    parser.add_argument(
+        "--input_dropout",
+        type=float,
+        default=0.3,
+        help="Fraction of teacher-forced input bytes replaced by MASK during "
+        "training, so the decoder must read the concept. 0 reproduces the "
+        "original (collapsed) decoder.",
+    )
+    parser.add_argument(
+        "--min_recon_chrf",
+        type=float,
+        default=50.0,
+        help="Exit non-zero if final held-out reconstruction chrF++ is below "
+        "this, so a pipeline does not go on to train the LCM on a decoder "
+        "that cannot reproduce its own inputs. 0 disables the gate.",
+    )
     parser.add_argument("--epochs", type=int, default=10)
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--dec_dim", type=int, default=512)
-    parser.add_argument("--n_layers", type=int, default=6)
+    parser.add_argument(
+        "--n_layers",
+        type=int,
+        default=4,
+        help="Decoder depth. Smaller is deliberate: a deep decoder can model "
+        "Marathi bytes on its own and learn to ignore the concept.",
+    )
     parser.add_argument("--n_heads", type=int, default=8)
     parser.add_argument("--max_byte_len", type=int, default=512)
     parser.add_argument("--save_path", type=str, default="lcm_models/blt_decoder.pth")
@@ -895,39 +1366,70 @@ if __name__ == "__main__":
         args, ignore=DEFAULT_FINGERPRINT_IGNORE | {"batch_size"}
     )
 
-    from datasets import load_dataset
-    from tqdm import tqdm
+    from bhashasetu_utils import split_bhashasetu_pairs
 
-    print("Loading BhashaSetu dataset...")
-    ds = load_dataset("ParamTh/BhashaSetu", split="train", streaming=True)
-    sentences = []
-    for row in tqdm(ds, desc="Loading", total=args.num_sentences):
-        text = row.get("marathi", "")
-        if text and len(text.strip()) > 5:
-            sentences.append(text.strip())
-        if len(sentences) >= args.num_sentences:
-            break
-    print(f"Loaded {len(sentences)} sentences")
+    print("Loading BhashaSetu (leakage-free split)...")
+    split = split_bhashasetu_pairs(
+        1.0,
+        seed=args.data_seed,
+        test_examples=args.test_examples,
+        dev_examples=args.dev_examples,
+        max_train=args.num_sentences,
+        src_col=args.src_col,
+        tgt_col=args.tgt_col,
+    )
 
-    from blt_loader import BLTLoader
+    def _usable(ex):
+        return len(ex.source.strip()) > 5 and len(ex.target.strip()) > 5
 
+    train_pairs = [(ex.source, ex.target) for ex in split.train if _usable(ex)]
+    val_pairs = [(ex.source, ex.target) for ex in split.dev if _usable(ex)][
+        : max(args.val_sentences, 0)
+    ]
+    print(
+        f"Loaded {len(train_pairs)} training pairs + {len(val_pairs)} dev pairs "
+        f"(dropped {split.removed_overlap} training pairs overlapping dev/test)"
+    )
+    bilingual = args.mode == "bilingual"
+    sentences = [t for _, t in train_pairs]
+    val_sentences = [t for _, t in val_pairs]
+
+    from bpe_concept_loader import make_concept_loader, train_bpe_model
     from blt_local_encoder import DEFAULT_HASH_VOCAB, DEFAULT_NGRAM_SIZES
 
-    blt = BLTLoader(
-        entropy_model_path=args.entropy_model,
+    if args.encoder == "bpe" and not os.path.exists(args.bpe_model):
+        print(f"Training SentencePiece BPE ({args.bpe_vocab_size}) -> {args.bpe_model}")
+        train_bpe_model(
+            [x for p in train_pairs for x in p] if bilingual else sentences,
+            os.path.splitext(args.bpe_model)[0],
+            vocab_size=args.bpe_vocab_size,
+        )
+
+    blt = make_concept_loader(
+        args.encoder,
         device=args.device,
+        entropy_model=args.entropy_model,
+        bpe_model=args.bpe_model,
         concept_dim=args.concept_dim,
         encoder_dim=args.encoder_dim,
         encoder_layers=args.encoder_layers,
         latent_layers=args.latent_layers,
         encoder_heads=args.encoder_heads,
-        encoder_window=args.encoder_window,
-        use_hash_ngrams=not args.no_hash_ngrams,
-        ngram_sizes=tuple(args.ngram_sizes) if args.ngram_sizes else DEFAULT_NGRAM_SIZES,
-        hash_vocab_size=(
-            args.hash_vocab_size
-            if args.hash_vocab_size is not None
-            else DEFAULT_HASH_VOCAB
+        **(
+            dict(
+                encoder_window=args.encoder_window,
+                use_hash_ngrams=not args.no_hash_ngrams,
+                ngram_sizes=(
+                    tuple(args.ngram_sizes) if args.ngram_sizes else DEFAULT_NGRAM_SIZES
+                ),
+                hash_vocab_size=(
+                    args.hash_vocab_size
+                    if args.hash_vocab_size is not None
+                    else DEFAULT_HASH_VOCAB
+                ),
+            )
+            if args.encoder == "blt"
+            else {}
         ),
     )
 
@@ -937,6 +1439,8 @@ if __name__ == "__main__":
         n_layers=args.n_layers,
         n_heads=args.n_heads,
         max_decode_len=args.max_byte_len,
+        memory_slots=args.memory_slots,
+        n_langs=len(LANGS) if bilingual else 0,
     )
     total_params = sum(p.numel() for p in decoder.parameters())
     print(f"Decoder parameters: {total_params:,}")
@@ -966,6 +1470,15 @@ if __name__ == "__main__":
         ),
         plot_formats=plot_formats(args),
         budget=EpochBudget.from_args(args, label="byte cross-entropy"),
+        input_dropout=args.input_dropout,
+        val_sentences=val_sentences,
+        val_decode=args.val_decode,
+        pairs=train_pairs if bilingual else None,
+        val_pairs=val_pairs if bilingual else None,
+        w_src_recon=args.w_src_recon,
+        w_translate=args.w_translate,
+        w_align=args.w_align,
+        align_temperature=args.align_temperature,
         recorder=ResultsRecorder(
             args,
             run_name=os.path.splitext(os.path.basename(args.save_path))[0]
@@ -975,19 +1488,74 @@ if __name__ == "__main__":
         ),
     )
 
-    print("\nTesting reconstruction on sample sentences...")
-    trained.eval()
-    test_sents = sentences[:5]
-    test_embs = blt.encode_sentences_batch(test_sents)
-    test_embs_tensor = torch.stack(test_embs).to(args.device)
-    decoded = trained.decode(test_embs_tensor)
-    for orig, dec in zip(test_sents, decoded):
-        try:
-            print(f"  Original: {orig[:80]}")
-            print(f"  Decoded:  {dec[:80]}")
-            print()
-        except UnicodeEncodeError:
-            import sys
+    # Final held-out check on the SELECTED checkpoint. `trained` (and the
+    # in-memory pooler) are the last epoch's weights, which need not be the
+    # best ones, so reload what was saved.
+    import json
 
-            sys.stdout.buffer.write(f"  Original: {orig[:80]}\n".encode("utf-8"))
-            sys.stdout.buffer.write(f"  Decoded:  {dec[:80]}\n\n".encode("utf-8"))
+    from recon_eval import evaluate_reconstruction, format_report, safe_print
+
+    probe = val_sentences if val_sentences else sentences[:200]
+    label = "held-out" if val_sentences else "TRAINING (no held-out set given)"
+    if os.path.exists(args.save_path):
+        trained = load_decoder(args.save_path, device=args.device)
+        if not args.no_train_pooler and os.path.exists(args.pooler_save_path):
+            blt.load_pooler(args.pooler_save_path)
+    print(f"\nFinal reconstruction check on {len(probe)} {label} sentences...")
+    final = evaluate_reconstruction(
+        trained,
+        blt,
+        probe,
+        threshold=args.threshold,
+        max_byte_len=args.max_byte_len,
+        n_decode=len(probe),
+        n_samples=10,
+        device=args.device,
+        lang="mar" if bilingual else None,
+    )
+    safe_print(format_report(final, prefix="  [recon final]"))
+    xl = None
+    if bilingual and val_pairs:
+        from recon_eval import evaluate_crosslingual
+
+        xl = evaluate_crosslingual(
+            trained,
+            blt,
+            [s for s, _ in val_pairs],
+            [t for _, t in val_pairs],
+            threshold=args.threshold,
+            max_byte_len=args.max_byte_len,
+            device=args.device,
+        )
+        print(
+            f"  [xling final] EN->MR direct chrF++ {xl['xling_chrF++']:.2f} | "
+            f"retrieval@{xl['retrieval_batch']} {xl['retrieval_acc']:.1%}"
+        )
+
+    stem = os.path.splitext(args.save_path)[0]
+    report = {k: v for k, v in final.items() if k not in ("hypotheses", "references")}
+    report.update(split=label, min_recon_chrf=args.min_recon_chrf)
+    if xl is not None:
+        report.update(
+            xling_chrF=xl["xling_chrF++"],
+            retrieval_acc=xl["retrieval_acc"],
+            xling_samples=xl["samples"],
+        )
+    with open(f"{stem}_recon.json", "w", encoding="utf-8") as fh:
+        json.dump(report, fh, ensure_ascii=False, indent=2)
+    with open(f"{stem}_recon.tsv", "w", encoding="utf-8") as fh:
+        fh.write("reference\treconstruction\n")
+        for r, h in zip(final["references"], final["hypotheses"]):
+            fh.write(f"{r.replace(chr(9), ' ')}\t{h.replace(chr(9), ' ')}\n")
+    print(f"  wrote {stem}_recon.json and {stem}_recon.tsv")
+
+    if args.min_recon_chrf > 0 and not (
+        final["recon_chrF++"] >= args.min_recon_chrf
+    ):
+        print(
+            f"\nRECONSTRUCTION GATE FAILED: chrF++ {final['recon_chrF++']:.2f} < "
+            f"{args.min_recon_chrf}. Do not train the LCM on this decoder -- it "
+            "cannot reproduce its own inputs, so every translation it renders "
+            "will be capped near this score."
+        )
+        sys.exit(3)

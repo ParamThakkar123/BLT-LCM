@@ -29,7 +29,7 @@ from bhashasetu_utils import (
     DEFAULT_NOISE_LEVELS,
     ParallelExample,
     add_character_noise,
-    load_bhashasetu_pairs,
+    split_bhashasetu_pairs,
 )
 from eval_metrics import compute_bleu, compute_chrf, compute_ter
 from device_utils import report_device
@@ -118,9 +118,19 @@ def main():
     p.add_argument("--split", default="train")
     p.add_argument("--fraction", type=float, default=0.25)
     p.add_argument("--max_examples", type=int, default=None)
-    p.add_argument("--eval_examples", type=int, default=500)
-    p.add_argument("--src_col", default=None)
-    p.add_argument("--tgt_col", default=None)
+    p.add_argument(
+        "--eval_examples",
+        type=int,
+        default=None,
+        help="Deprecated and ignored: the test set is the fixed one of "
+        "bhashasetu_utils.split_bhashasetu_pairs (--test_examples), shared "
+        "with every other system.",
+    )
+    p.add_argument("--data_seed", type=int, default=42)
+    p.add_argument("--test_examples", type=int, default=1000)
+    p.add_argument("--dev_examples", type=int, default=1000)
+    p.add_argument("--src_col", default="english")
+    p.add_argument("--tgt_col", default="marathi")
     p.add_argument("--out_dir", default="runs/bpe_llama8b")
     p.add_argument("--epochs", type=float, default=1.0)
     p.add_argument("--batch_size", type=int, default=1)
@@ -166,22 +176,26 @@ def main():
     from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 
     os.makedirs(args.out_dir, exist_ok=True)
-    pairs = load_bhashasetu_pairs(
-        args.dataset,
-        args.split,
+    # Same fixed, leakage-free test set as BLT-LCM / the BPE twin / SONAR-LCM
+    # (train_lcm_blt_mt.py): identical sentences for every system and fraction.
+    data = split_bhashasetu_pairs(
         args.fraction,
-        args.max_examples,
-        args.src_col,
-        args.tgt_col,
+        dataset_name=args.dataset,
+        split=args.split,
+        seed=args.data_seed,
+        test_examples=args.test_examples,
+        dev_examples=args.dev_examples,
+        max_train=args.max_examples,
+        src_col=args.src_col,
+        tgt_col=args.tgt_col,
     )
-    if len(pairs) < 2:
+    train_pairs, eval_pairs = data.train, data.test
+    if len(train_pairs) < 2:
         raise RuntimeError(
             "Need at least two parallel examples. Check src/tgt columns."
         )
-    split = max(1, int(len(pairs) * 0.95))
-    train_pairs, eval_pairs = pairs[:split], pairs[split : split + args.eval_examples]
-    if not eval_pairs:
-        eval_pairs = train_pairs[: min(args.eval_examples, len(train_pairs))]
+    if args.eval_examples is not None:
+        print("NOTE: --eval_examples is ignored; scoring the fixed test set.")
 
     tokenizer = AutoTokenizer.from_pretrained(
         args.model_name, use_fast=True, token=os.environ.get("HF_TOKEN")

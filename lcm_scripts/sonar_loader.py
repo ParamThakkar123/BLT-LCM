@@ -92,3 +92,52 @@ class SonarLoader:
             max_seq_len=max_seq_len,
             batch_size=self.batch_size,
         )
+
+
+SONAR_LANG_CODES = {"eng": "eng_Latn", "mar": "mar_Deva"}
+
+
+class SonarConceptAdapter:
+    """``SonarLoader`` behind the concept-encoder interface of the MT pipeline.
+
+    Lets ``train_lcm_blt_mt.py --encoder sonar`` run the SONAR-LCM baseline
+    through the very same split, LCM, loss, noise draws, metrics and no-LCM
+    ablation as BLT-LCM -- the only thing that changes is the concept encoder
+    and decoder. Unlike the byte encoder, SONAR needs the source language of
+    every sentence (``lang``).
+    """
+
+    kind = "sonar"
+
+    def __init__(self, device="cuda", batch_size: int = 128):
+        self.sonar = SonarLoader(device=device, batch_size=batch_size)
+        self.device = self.sonar.device
+        self.dim = SONAR_EMBEDDING_DIM
+
+    @torch.no_grad()
+    def encode_sentences_batch(self, sentences, threshold=None, lang="mar"):
+        if not sentences:
+            return []
+        emb = self.sonar.encode_sentences(
+            list(sentences), lang=SONAR_LANG_CODES.get(lang, lang)
+        )
+        return list(emb.float().unbind(0))
+
+
+class SonarDecoderAdapter:
+    """SONAR's own text decoder behind ``BLTDecoder.decode``'s signature."""
+
+    n_langs = len(SONAR_LANG_CODES)
+    embed_dim = SONAR_EMBEDDING_DIM
+
+    def __init__(self, adapter: SonarConceptAdapter):
+        self.sonar = adapter.sonar
+
+    def decode(self, embeddings, max_len=None, lang="mar", **_):
+        # max_len is in bytes for the byte decoder; SONAR counts subword
+        # tokens, so a byte budget is a generous token budget.
+        return self.sonar.decode_embeddings(
+            embeddings,
+            target_lang=SONAR_LANG_CODES.get(lang, lang),
+            max_seq_len=max_len or 256,
+        )

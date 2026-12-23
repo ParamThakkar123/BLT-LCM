@@ -40,7 +40,6 @@ import torch
 from tqdm import tqdm
 
 from base_lcm import BaseLCM
-from blt_loader import BLTLoader
 from blt_decoder import load_decoder
 from bhashasetu_utils import add_character_noise
 from eval_metrics import compute_all
@@ -96,7 +95,7 @@ def translate(lcm, decoder, blt, srcs, args, device, desc="translate"):
             pred = lcm(batch)
             if pred.dim() == 1:
                 pred = pred.unsqueeze(0)
-            hyps.extend(decoder.decode(pred, max_len=args.max_decode_len))
+            hyps.extend(decoder.decode(pred, max_len=args.max_decode_len, lang="mar"))
     return hyps
 
 
@@ -122,7 +121,9 @@ def main():
         required=True,
         help="One checkpoint, or several (one per training seed) to get error bars.",
     )
-    p.add_argument("--entropy_model", required=True)
+    p.add_argument("--encoder", choices=["blt", "bpe"], default="blt")
+    p.add_argument("--entropy_model", default=None)
+    p.add_argument("--bpe_model", default="lcm_models/bpe_twin/spm.model")
     p.add_argument("--pooler", default="lcm_models/blt_pooler.pth")
     p.add_argument("--decoder", default="lcm_models/blt_decoder.pth")
     p.add_argument("--model_dim", type=int, default=2048)
@@ -185,10 +186,14 @@ def main():
         )
 
     # --- encoder / decoder (shared across checkpoints) ---
-    blt = BLTLoader(
-        entropy_model_path=args.entropy_model,
+    from bpe_concept_loader import make_concept_loader
+
+    blt = make_concept_loader(
+        args.encoder,
         device=str(device),
         pooler_path=args.pooler,
+        entropy_model=args.entropy_model,
+        bpe_model=args.bpe_model,
     )
     if not os.path.exists(args.decoder):
         raise FileNotFoundError(

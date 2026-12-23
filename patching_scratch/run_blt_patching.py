@@ -701,12 +701,13 @@ def train_entropy_model(
     plot_formats=("png",),
     budget=None,
     recorder=None,
+    run_name="entropy_model_marathi",
 ):
     print(f"\n{'='*60}")
     print(f"Training Byte-Level Entropy Model")
     print(f"  Architecture: {n_layers} layers, dim={dim}, heads={n_heads}")
     print(f"  Max sequence length: {max_seqlen}")
-    print(f"  Training on: {len(marathi_texts)} Marathi sentences")
+    print(f"  Training on: {len(marathi_texts)} sentences")
     print(f"{'='*60}\n")
 
     torch.set_default_dtype(torch.float32)
@@ -744,7 +745,7 @@ def train_entropy_model(
     # so it rides in the checkpoint alongside the model and optimizer.
     ckpt = TrainingCheckpointer(
         ckpt_dir,
-        prefix="entropy_model_marathi",
+        prefix=run_name,
         suffix=".pt",
         fingerprint=fingerprint,
         max_keep=max_checkpoints,
@@ -763,8 +764,8 @@ def train_entropy_model(
 
     history = TrainingHistory(
         plot_dir,
-        run_name="entropy_model_marathi",
-        title="Byte-level entropy model (Marathi)",
+        run_name=run_name,
+        title=f"Byte-level entropy model ({run_name})",
         fingerprint=fingerprint,
         resume=resume != "never",
         formats=plot_formats,
@@ -1120,7 +1121,18 @@ def main():
         help="train_and_patch: train from scratch then patch. patch_only: load saved model.",
     )
     parser.add_argument(
-        "--num_sentences", type=int, default=10000, help="Number of Marathi sentences"
+        "--num_sentences",
+        type=int,
+        default=10000,
+        help="Number of training texts (summed over --text_cols)",
+    )
+    parser.add_argument(
+        "--text_cols",
+        nargs="+",
+        default=["marathi"],
+        help="Dataset columns to train on. EN->MR translation needs "
+        "'english marathi': with Marathi alone, English source sentences are "
+        "patched by a model that has never seen Latin script.",
     )
     parser.add_argument(
         "--threshold",
@@ -1207,9 +1219,10 @@ def main():
         args, os.path.dirname(os.path.abspath(args.save_model)) or "."
     )
     formats = plot_formats(args)
+    run_name = os.path.splitext(os.path.basename(args.save_model))[0] or "entropy_model"
     recorder = ResultsRecorder(
         args,
-        run_name="entropy_model_marathi",
+        run_name=run_name,
         script="run_blt_patching.py",
         fingerprint=fingerprint,
     )
@@ -1218,14 +1231,16 @@ def main():
     print("Loading BhashaSetu dataset from HuggingFace (streaming)...")
 
     ds = load_dataset("ParamTh/BhashaSetu", split="train", streaming=True)
-    marathi_texts = []
+    marathi_texts = []  # name kept; holds every --text_cols column, interleaved
     for row in tqdm(ds, desc="Loading dataset", unit="rows", total=args.num_sentences):
-        text = row.get("marathi", "")
-        if text and len(text.strip()) > 5:
-            marathi_texts.append(text)
+        for col in args.text_cols:
+            text = row.get(col, "")
+            if text and len(text.strip()) > 5:
+                marathi_texts.append(text)
         if len(marathi_texts) >= args.num_sentences:
             break
-    print(f"Selected {len(marathi_texts)} Marathi sentences")
+    marathi_texts = marathi_texts[: args.num_sentences]
+    print(f"Selected {len(marathi_texts)} texts from columns {args.text_cols}")
 
     # ---- Build / load entropy model ----
     if args.load_model and os.path.exists(args.load_model):
@@ -1274,6 +1289,7 @@ def main():
                 args, label="byte cross-entropy", epochs=args.train_epochs
             ),
             recorder=recorder,
+            run_name=run_name,
         )
         # Save model with config for easy reloading
         if args.save_model:

@@ -53,7 +53,9 @@ def mt_record(*, epochs=3, epochs_run=3, seed=42, data_seed=42, fraction=0.25,
             "seed": seed,
             "data_seed": data_seed,
             "noise_levels": [0.0, 0.1, 0.2],
-            "entropy_model": "patching_scratch/entropy_model_marathi.pt",
+            "entropy_model": "patching_scratch/entropy_model_bilingual.pt",
+            "encoder": "blt",
+            "test_examples": 1000,
         },
         "metrics": {"epochs_run": epochs_run},
         "info": {"mode": "fixed", "stop_reason": "reached the --epochs cap of %d" % epochs},
@@ -61,8 +63,9 @@ def mt_record(*, epochs=3, epochs_run=3, seed=42, data_seed=42, fraction=0.25,
     }
 
 
+# Two systems per noise level: the LCM and the no-LCM direct ablation.
 NOISE_CSV = "model,fraction,noise,seed,BLEU\n" + "".join(
-    f"blt_lcm_mt,0.25,{n},42,10.0\n" for n in (0.0, 0.1, 0.2)
+    f"{m},0.25,{n},42,10.0\n" for n in (0.0, 0.1, 0.2) for m in ("blt_lcm_mt", "blt_direct")
 )
 
 
@@ -96,8 +99,8 @@ def checkout(tmp_path):
     # Stage 2 refuses to start without the decoder and pooler on disk; the tests
     # that care about the checkpoints being absent remove them explicitly.
     (repo / "lcm_models").mkdir()
-    (repo / "lcm_models" / "blt_decoder.pth").write_bytes(b"fake")
-    (repo / "lcm_models" / "blt_pooler.pth").write_bytes(b"fake")
+    for name in DECODER_FILES:
+        (repo / "lcm_models" / name).write_bytes(b"fake")
     return repo
 
 
@@ -193,7 +196,7 @@ def test_a_published_cell_missing_noise_levels_is_run(checkout):
     publish(checkout, MT_RUN, mt_record(), {MT_CSV: partial})
     out = drive(checkout, "--only", MT_STEP)
 
-    assert "1/3 result rows" in out
+    assert "1/6 result rows" in out
     assert ran(out)
 
 
@@ -249,15 +252,24 @@ def test_an_unreachable_remote_is_not_fatal(checkout):
 # --------------------------------------------------------------------------- #
 
 
-def decoder_record():
+# The driver trains the bilingual concept space under new names, so neither the
+# collapsed v1 checkpoints (blt_decoder.pth / blt_pooler.pth) nor the
+# Marathi-only v2 ones can ever be picked up.
+DECODER_RUN = "blt_decoder_bi"
+DECODER_FILES = ("blt_decoder_bi.pth", "blt_pooler_bi.pth")
+
+
+def decoder_record(run_name=DECODER_RUN, num_sentences=300000):
     return {
-        "run_name": "blt_decoder",
+        "run_name": run_name,
         "script": "blt_decoder.py",
         "finished_utc": "2026-08-16T10:00:00Z",
         "hyperparameters": {
             "epochs": 10,
-            "num_sentences": 50000,
-            "entropy_model": "patching_scratch/entropy_model_marathi.pt",
+            "num_sentences": num_sentences,
+            "entropy_model": "patching_scratch/entropy_model_bilingual.pt",
+            "mode": "bilingual",
+            "encoder": "blt",
         },
         "metrics": {"epochs_run": 10},
         "info": {"mode": "fixed"},
@@ -267,9 +279,9 @@ def decoder_record():
 
 def test_a_producer_step_still_runs_when_its_checkpoints_are_absent(checkout):
     """The decoder's outputs are never published, and Stage 2 loads them."""
-    for name in ("blt_decoder.pth", "blt_pooler.pth"):
+    for name in DECODER_FILES:
         (checkout / "lcm_models" / name).unlink()
-    publish(checkout, "blt_decoder", decoder_record())
+    publish(checkout, DECODER_RUN, decoder_record())
     out = drive(checkout, "--only", "decoder")
 
     assert "never published and are missing here" in out
@@ -277,7 +289,7 @@ def test_a_producer_step_still_runs_when_its_checkpoints_are_absent(checkout):
 
 
 def test_a_producer_step_is_skipped_when_its_checkpoints_are_here(checkout):
-    publish(checkout, "blt_decoder", decoder_record())
+    publish(checkout, DECODER_RUN, decoder_record())
     out = drive(checkout, "--only", "decoder")
 
     assert "published on origin/main" in out
@@ -285,13 +297,35 @@ def test_a_producer_step_is_skipped_when_its_checkpoints_are_here(checkout):
 
 
 def test_trusting_producers_skips_it_anyway(checkout):
-    for name in ("blt_decoder.pth", "blt_pooler.pth"):
+    for name in DECODER_FILES:
         (checkout / "lcm_models" / name).unlink()
-    publish(checkout, "blt_decoder", decoder_record())
+    publish(checkout, DECODER_RUN, decoder_record())
     out = drive(checkout, "--only", "decoder", TRUST_REMOTE_PRODUCERS=1)
 
     assert "published on origin/main" in out
     assert "blt_decoder.py" not in out
+
+
+def test_a_published_v1_decoder_is_not_finished_work(checkout):
+    """v1 ignored its concept; its record must not stand in for the v2 run."""
+    for name in ("blt_decoder.pth", "blt_pooler.pth"):
+        (checkout / "lcm_models" / name).write_bytes(b"stale v1")
+    publish(checkout, "blt_decoder", decoder_record("blt_decoder", 50000))
+    out = drive(checkout, "--only", "decoder")
+
+    assert "blt_decoder.py" in out
+    assert "blt_decoder_bi.pth" in out
+
+
+def test_a_published_cell_decoded_with_v1_is_run_again(checkout):
+    record = mt_record()
+    record["hyperparameters"]["decoder"] = "lcm_models/blt_decoder.pth"
+    record["hyperparameters"]["pooler"] = "lcm_models/blt_pooler.pth"
+    publish(checkout, MT_RUN, record, {MT_CSV: NOISE_CSV})
+    out = drive(checkout, "--only", MT_STEP)
+
+    assert "different configuration" in out
+    assert ran(out)
 
 
 def test_strict_mode_rejects_a_record_from_unknown_code(checkout):
@@ -448,3 +482,33 @@ def test_a_dry_run_publishes_nothing(checkout):
 
 if __name__ == "__main__":  # pragma: no cover
     sys.exit(pytest.main([__file__, "-q"]))
+
+
+# --------------------------------------------------------------------------- #
+# The plan itself: the bilingual pipeline, every encoder on one test set
+# --------------------------------------------------------------------------- #
+
+
+def test_the_plan_trains_a_shared_concept_space_and_three_mt_grids(checkout):
+    # The driver skips analyses whose script is absent; stand them in.
+    for name in ("fertility_audit.py", "fertility_chrf_scatter.py"):
+        (checkout / "lcm_scripts" / name).write_text("", encoding="utf-8")
+    (checkout / "morpheme_alignment").mkdir()
+    (checkout / "morpheme_alignment" / "patch_alignment_eval.py").write_text("", encoding="utf-8")
+    out = drive(checkout, "--list", REMOTE_RESULTS=0)
+
+    assert "--text_cols english marathi" in out
+    assert "--mode bilingual --encoder blt" in out
+    assert "--mode bilingual --encoder bpe" in out
+    for enc in ("blt", "bpe", "sonar"):
+        assert f"--encoder {enc} " in out
+    # Every MT cell is scored on the same fixed test split.
+    mt_lines = [ln for ln in out.splitlines() if "train_lcm_blt_mt.py" in ln]
+    assert mt_lines and all("--test_examples 1000" in ln for ln in mt_lines)
+    # The next-sentence "baselines" are not in the MT benchmark any more.
+    assert "--models bpe_transformer " in out
+    assert "sonar_lcm" not in out.split("bench:baselines", 1)[1].split("\n", 2)[1]
+    # The lambda-vs-gain analysis compares BLT with its BPE twin on the test set.
+    assert "--corpus_file lcm_models/mt_test_refs.txt" in out
+    assert "lcm_bpe_mt_fraction0.8_s42_hyps_noise0.txt" in out
+    assert "analysis:patch_alignment" in out and "analysis:chunk_ablation" not in out

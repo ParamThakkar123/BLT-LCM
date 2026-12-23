@@ -1,7 +1,13 @@
-"""Train and benchmark the SONAR-embedding + BaseLCM baseline on BhashaSetu.
+"""Train and benchmark the SONAR-embedding + BaseLCM next-sentence model on BhashaSetu.
 
-The baseline encodes Marathi sentence documents with ``SonarLoader`` (XLM-R based
-SONAR-like embeddings), trains BaseLCM for next-sentence embedding prediction,
+NOT AN MT BASELINE. This is Marathi next-sentence prediction with
+nearest-neighbour retrieval decoding -- a different task from EN->MR
+translation, so its scores cannot sit in the MT table. The concept-level MT
+comparisons run through train_lcm_blt_mt.py on the shared fixed split:
+``--encoder sonar`` (SONAR-LCM) and ``--encoder bpe`` (the BPE twin).
+
+The model encodes Marathi sentence documents with ``SonarLoader`` (the
+released SONAR text encoder, ``text_sonar_basic_encoder``), trains BaseLCM for next-sentence embedding prediction,
 and decodes predictions through nearest-neighbor retrieval. Metrics are BLEU,
 chrF++ and TER at clean, 10% noisy and 20% noisy evaluation settings.
 """

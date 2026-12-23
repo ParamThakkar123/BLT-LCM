@@ -493,6 +493,16 @@ class BLTLoader:
         """
         return self.encode_to_tensor(tokens_batch, threshold, **kwargs)
 
+    # Encoder-side tokenization. Concept-space training stores what the encoder
+    # consumes separately from the decoder's byte targets, so a BPE-tokenized
+    # twin encoder (bpe_concept_loader.BPEConceptLoader) can be trained through
+    # exactly the same loop: the only thing that differs is this method.
+    kind = "blt"
+
+    def tokenize(self, text: str) -> list:
+        """Text -> the ids this encoder consumes (UTF-8 bytes, offset)."""
+        return text_to_byte_tokens(text)
+
     def encode_sentences_batch(self, sentences, threshold=DEFAULT_THRESHOLD):
         """Encode raw text sentences to BLT concept embeddings (inference).
 

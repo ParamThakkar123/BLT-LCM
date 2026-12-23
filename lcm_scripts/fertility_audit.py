@@ -65,6 +65,21 @@ _parser.add_argument(
     help="'auto' (default) continues from a partial per-word detail JSONL whose "
     "configuration matches; 'never' discards it and starts over.",
 )
+_parser.add_argument(
+    "--corpus_file",
+    default=None,
+    help="Audit exactly these sentences (one per line, or a JSON list), in "
+    "order, so sentence_id i is line i. fertility_chrf_scatter.py joins classes "
+    "to hypotheses by that id, so for the lambda-vs-gain analysis this MUST be "
+    "the MT test references (train_lcm_blt_mt.py writes mt_test_refs.txt).",
+)
+_parser.add_argument(
+    "--sample_size",
+    type=int,
+    default=5000,
+    help="Sentences audited (default 5000; 0 = all of --corpus_file).",
+)
+_parser.add_argument("--out_dir", default=None, help="Default: results/")
 ARGS = _parser.parse_args()
 
 # ── Indic NLP setup ──────────────────────────────────────────────────────────
@@ -180,8 +195,13 @@ def _generate_corpus_from_bhashasetu(path: str, num_sentences: int) -> list:
     return collected
 
 
+if ARGS.corpus_file:
+    CORPUS_PATH = ARGS.corpus_file
 logger.info("Loading corpus from %s…", CORPUS_PATH)
-if os.path.exists(CORPUS_PATH):
+if ARGS.corpus_file and not CORPUS_PATH.endswith(".json"):
+    with open(CORPUS_PATH, encoding="utf-8") as f:
+        all_sentences = [ln.rstrip("\n") for ln in f]
+elif os.path.exists(CORPUS_PATH):
     with open(CORPUS_PATH, "r", encoding="utf-8") as f:
         all_sentences = json.load(f)
 else:
@@ -190,13 +210,17 @@ logger.info("Corpus loaded: %d sentences total", len(all_sentences))
 
 # Use a sample for efficiency — Stanza POS tagging is slower than byte-level ops.
 # 5000 sentences gives statistically robust estimates; increase if needed.
-SAMPLE_SIZE = min(5000, len(all_sentences))
+SAMPLE_SIZE = (
+    len(all_sentences)
+    if ARGS.sample_size <= 0
+    else min(ARGS.sample_size, len(all_sentences))
+)
 sentences = all_sentences[:SAMPLE_SIZE]
 logger.info("Processing sample: %s / %s sentences", SAMPLE_SIZE, len(all_sentences))
 
 # ── Process sentences ────────────────────────────────────────────────────────
 
-RESULTS_DIR = os.path.join(os.path.dirname(__file__), "..", "results")
+RESULTS_DIR = ARGS.out_dir or os.path.join(os.path.dirname(__file__), "..", "results")
 os.makedirs(RESULTS_DIR, exist_ok=True)
 
 FINGERPRINT = config_fingerprint(

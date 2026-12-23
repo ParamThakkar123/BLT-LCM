@@ -118,12 +118,29 @@ set -uo pipefail
 # configuration
 # --------------------------------------------------------------------------- #
 
-ENTROPY_MODEL=${ENTROPY_MODEL:-patching_scratch/entropy_model_marathi.pt}
+# The entropy model patches the ENGLISH source as well as Marathi, so it is
+# trained on both columns (step "entropy"). The repository's Marathi-only
+# model saw no Latin script at all.
+ENTROPY_MODEL=${ENTROPY_MODEL:-patching_scratch/entropy_model_bilingual.pt}
+ENTROPY_RUN=$(basename "$ENTROPY_MODEL" .pt)
+ENTROPY_TEXTS=${ENTROPY_TEXTS:-400000}
+ENTROPY_EPOCHS=${ENTROPY_EPOCHS:-3}
 COMET_MODEL=${COMET_MODEL:-Unbabel/wmt22-comet-da}
 FRACTIONS=(0.25 0.50 0.80)
 SEEDS=(42 43 44)
 NOISE_LEVELS=(0.0 0.1 0.2)
-BENCH_MODELS=(bpe_transformer bpe_lcm sonar_lcm)
+# Only baselines that TRANSLATE. bpe_lcm / sonar_lcm in the benchmark script
+# are next-sentence prediction on Marathi with retrieval decoding -- a
+# different task, not comparable with an EN->MR number. The concept-level
+# comparisons (SONAR-LCM, BPE twin) run through train_lcm_blt_mt.py instead,
+# on the same split, LCM, loss and test set as BLT-LCM (MT_ENCODERS).
+BENCH_MODELS=(bpe_transformer)
+# blt = the method; bpe = the controlled BPE twin; sonar = SONAR-LCM (real
+# SONAR, needs the apptainer image, see SONAR_RUN).
+read -r -a MT_ENCODERS <<< "${MT_ENCODERS:-blt bpe sonar}"
+# One fixed test set for every system and fraction (split_bhashasetu_pairs).
+TEST_EXAMPLES=${TEST_EXAMPLES:-1000}
+DEV_EXAMPLES=${DEV_EXAMPLES:-1000}
 DATA_SEED=${DATA_SEED:-42}
 MAX_OOM_RETRIES=${MAX_OOM_RETRIES:-3}
 STOP_ON_FAIL=${STOP_ON_FAIL:-0}
@@ -132,7 +149,31 @@ STOP_ON_FAIL=${STOP_ON_FAIL:-0}
 # probe below has to ask for the same number the step is launched with, and two
 # copies of "10" would drift the moment one of them was edited.
 DECODER_EPOCHS=${DECODER_EPOCHS:-10}
-DECODER_SENTENCES=${DECODER_SENTENCES:-50000}
+# 50k sentences x 10 epochs (~2k steps) produced a decoder that ignored its
+# concept entirely (held-out reconstruction ~ unrelated Marathi), and it was
+# Marathi-only, so English concepts never entered a space it could decode.
+# The bilingual concept space trains on 300k EN/MR pairs with reconstruction
+# in both languages + translation + InfoNCE alignment, memory slots and
+# input-byte dropout, and is selected on held-out MR reconstruction and
+# EN->MR cross-lingual chrF++.
+DECODER_SENTENCES=${DECODER_SENTENCES:-300000}
+DECODER_VAL_SENTENCES=${DECODER_VAL_SENTENCES:-1000}
+# Held-out reconstruction chrF++ the decoder must reach; below it the decoder
+# step exits 3 and every MT cell refuses to train (--require_recon).
+MIN_RECON_CHRF=${MIN_RECON_CHRF:-50}
+# New file names, so neither this driver nor a resumed run can pick up the
+# collapsed v1 or the Marathi-only v2 checkpoints, or count their published
+# records as finished work.
+DECODER_CKPT=${DECODER_CKPT:-lcm_models/blt_decoder_bi.pth}
+POOLER_CKPT=${POOLER_CKPT:-lcm_models/blt_pooler_bi.pth}
+DECODER_RUN=$(basename "$DECODER_CKPT" .pth)
+# The BPE twin: same stack and training, SentencePiece tokens in.
+BPE_MODEL=${BPE_MODEL:-lcm_models/bpe_twin/spm.model}
+BPE_DECODER_CKPT=${BPE_DECODER_CKPT:-lcm_models/bpe_twin/bpe_decoder_bi.pth}
+BPE_POOLER_CKPT=${BPE_POOLER_CKPT:-lcm_models/bpe_twin/bpe_encoder_bi.pth}
+# SONAR needs sonar-space/fairseq2, which only exist inside the apptainer
+# image (apptainer.md). Override SONAR_RUN for another launcher.
+SONAR_SIF=${SONAR_SIF:-lcm-sonar.sif}
 MT_EPOCHS=${MT_EPOCHS:-3}
 BENCH_EPOCHS=${BENCH_EPOCHS:-1}
 LLAMA_EPOCHS=${LLAMA_EPOCHS:-1}
@@ -1290,31 +1331,72 @@ frac_tag() { echo "${1/./}"; }   # 0.25 -> 025
 # driver has to normalise the same way to predict them: 0.50 -> 0.5.
 frac_num() { printf '%g' "$1"; }
 
+# Per-encoder checkpoint paths: blt|bpe -> decoder / encoder sidecar.
+dec_ckpt_for()  { [[ "$1" == bpe ]] && echo "$BPE_DECODER_CKPT" || echo "$DECODER_CKPT"; }
+enc_ckpt_for()  { [[ "$1" == bpe ]] && echo "$BPE_POOLER_CKPT"  || echo "$POOLER_CKPT"; }
+
+build_entropy() {
+    CMD=("${UV_RUN[@]}" patching_scratch/run_blt_patching.py
+         --mode train_and_patch
+         --text_cols english marathi
+         --num_sentences "$ENTROPY_TEXTS" --train_epochs "$ENTROPY_EPOCHS"
+         --save_model "$ENTROPY_MODEL"
+         --output "runs/${ENTROPY_RUN}_patched.jsonl"
+         --resume auto)
+    STEP_ARTIFACTS=("$ENTROPY_MODEL")
+    STEP_PROBE=(--epochs "$ENTROPY_EPOCHS"
+                --history "patching_scratch/${ENTROPY_RUN}_history.json"
+                --run-json "$RESULTS_RUNS_DIR/${ENTROPY_RUN}/run.json"
+                --file "$ENTROPY_MODEL")
+    # Every later BLT step loads this file, and it is never published.
+    STEP_KIND="producer"
+    STEP_REMOTE_RUN="$ENTROPY_RUN"
+    STEP_REMOTE_SPEC=(--epochs "$ENTROPY_EPOCHS"
+                      --expect "num_sentences=$ENTROPY_TEXTS")
+}
+
+DEC_ENCODER="blt"
 build_decoder() {
-    local bs="$1"
+    local bs="$1" enc="$DEC_ENCODER" dec_ckpt enc_ckpt run
+    dec_ckpt=$(dec_ckpt_for "$enc"); enc_ckpt=$(enc_ckpt_for "$enc")
+    run=$(basename "$dec_ckpt" .pth)
     CMD=("${UV_RUN[@]}" lcm_scripts/blt_decoder.py
+         --mode bilingual --encoder "$enc"
          --entropy_model "$ENTROPY_MODEL"
          --num_sentences "$DECODER_SENTENCES" --epochs "$DECODER_EPOCHS"
+         --val_sentences "$DECODER_VAL_SENTENCES"
+         --data_seed "$DATA_SEED"
+         --test_examples "$TEST_EXAMPLES" --dev_examples "$DEV_EXAMPLES"
+         --min_recon_chrf "$MIN_RECON_CHRF"
          --batch_size "$bs" --amp
-         --pooler_save_path lcm_models/blt_pooler.pth
-         --save_path lcm_models/blt_decoder.pth
+         --pooler_save_path "$enc_ckpt"
+         --save_path "$dec_ckpt"
          --resume auto)
-    STEP_ARTIFACTS=(lcm_models/blt_decoder.pth lcm_models/blt_pooler.pth)
+    [[ "$enc" == bpe ]] && CMD+=(--bpe_model "$BPE_MODEL")
+    # The held-out reconstruction report (<ckpt>_recon.json/.tsv) is written
+    # beside the checkpoint but is not an artifact later stages read: the gate
+    # is the step's exit status, and every MT cell re-checks with
+    # --require_recon before training.
+    STEP_ARTIFACTS=("$dec_ckpt" "$enc_ckpt")
+    [[ "$enc" == bpe ]] && STEP_ARTIFACTS+=("$BPE_MODEL")
     # blt_decoder.py names its history and its published run after the save
     # path's basename, and writes both beside the checkpoints.
     STEP_PROBE=(--epochs "$DECODER_EPOCHS"
-                --history lcm_models/blt_decoder_history.json
-                --run-json "$RESULTS_RUNS_DIR/blt_decoder/run.json"
-                --file lcm_models/blt_decoder.pth
-                --file lcm_models/blt_pooler.pth)
+                --history "$(dirname "$dec_ckpt")/${run}_history.json"
+                --run-json "$RESULTS_RUNS_DIR/${run}/run.json"
+                --file "$dec_ckpt"
+                --file "$enc_ckpt")
     # Stage 2 loads blt_decoder.pth and blt_pooler.pth, and neither is ever
     # published, so someone else's finished decoder run does not spare this
     # machine the training unless the checkpoints are already here.
     STEP_KIND="producer"
-    STEP_REMOTE_RUN="blt_decoder"
+    STEP_REMOTE_RUN="$run"
     STEP_REMOTE_SPEC=(--epochs "$DECODER_EPOCHS"
                       --expect "num_sentences=$DECODER_SENTENCES"
-                      --expect "entropy_model=$ENTROPY_MODEL")
+                      --expect "mode=bilingual"
+                      --expect "encoder=$enc"
+                      --expect "data_seed=$DATA_SEED")
+    [[ "$enc" == blt ]] && STEP_REMOTE_SPEC+=(--expect "entropy_model=$ENTROPY_MODEL")
 }
 
 ENCODE_FRACTION=""
@@ -1354,22 +1436,36 @@ build_encode() {
                       --expect "entropy_model=$ENTROPY_MODEL")
 }
 
-MT_FRACTION=""; MT_SEED=""
+MT_FRACTION=""; MT_SEED=""; MT_ENCODER="blt"
+mt_step_id() {  # BLT keeps its original ids; the other encoders are prefixed.
+    local enc="$1" f="$2" s="$3"
+    [[ "$enc" == blt ]] && echo "mt:f${f}_s${s}" || echo "mt:${enc}:f${f}_s${s}"
+}
 build_mt() {
-    local bs="$1" f="$MT_FRACTION" s="$MT_SEED" csv run
-    csv="results/blt_lcm_mt_${f}_s${s}.csv"
-    run="lcm_blt_mt_fraction$(frac_num "$f")_s${s}"
-    CMD=("${UV_RUN[@]}" lcm_scripts/train_lcm_blt_mt.py
-         --entropy_model "$ENTROPY_MODEL"
-         --pooler lcm_models/blt_pooler.pth
-         --decoder lcm_models/blt_decoder.pth
-         --fraction "$f" --epochs "$MT_EPOCHS" --batch_size "$bs"
-         --seed "$s" --data_seed "$DATA_SEED"
-         --noise_levels "${NOISE_LEVELS[@]}"
-         --comet_model "$COMET_MODEL"
-         --out_csv "$csv"
-         --embed_cache "embeddings/blt_mt_concepts_frac$(frac_tag "$f").pth"
-         --resume auto)
+    local bs="$1" f="$MT_FRACTION" s="$MT_SEED" enc="$MT_ENCODER" csv run cache
+    csv="results/${enc}_lcm_mt_${f}_s${s}.csv"
+    run="lcm_${enc}_mt_fraction$(frac_num "$f")_s${s}"
+    if [[ "$enc" == sonar ]]; then
+        cache="embeddings/sonar_mt_concepts_frac$(frac_tag "$f").pth"
+        CMD=("${SONAR_RUN[@]}" lcm_scripts/train_lcm_blt_mt.py --encoder sonar
+             --min_recon_chrf 0)
+    else
+        cache="embeddings/$(basename "$(dec_ckpt_for "$enc")" .pth)_mt_concepts_frac$(frac_tag "$f").pth"
+        CMD=("${UV_RUN[@]}" lcm_scripts/train_lcm_blt_mt.py --encoder "$enc"
+             --pooler "$(enc_ckpt_for "$enc")"
+             --decoder "$(dec_ckpt_for "$enc")"
+             --min_recon_chrf "$MIN_RECON_CHRF" --require_recon)
+        [[ "$enc" == blt ]] && CMD+=(--entropy_model "$ENTROPY_MODEL")
+        [[ "$enc" == bpe ]] && CMD+=(--bpe_model "$BPE_MODEL")
+    fi
+    CMD+=(--fraction "$f" --epochs "$MT_EPOCHS" --batch_size "$bs"
+          --seed "$s" --data_seed "$DATA_SEED"
+          --test_examples "$TEST_EXAMPLES" --dev_examples "$DEV_EXAMPLES"
+          --noise_levels "${NOISE_LEVELS[@]}"
+          --comet_model "$COMET_MODEL"
+          --out_csv "$csv"
+          --embed_cache "$cache"
+          --resume auto)
     # One concept cache per FRACTION, shared by all three seeds. The encoder is
     # frozen and runs under no_grad in eval mode, so the concepts of a fraction
     # are identical for every seed; train_lcm_blt_mt.py keys this cache on the
@@ -1383,11 +1479,12 @@ build_mt() {
     # A cell of the grid is only complete when the training ran its full
     # --epochs AND the evaluation produced a row for every noise level: the CSV
     # is written once, at the very end, after the last noise level is scored.
+    # Two rows per noise level: the LCM system and the no-LCM direct ablation.
     STEP_PROBE=(--epochs "$MT_EPOCHS"
                 --history "lcm_models/${run}_history.json"
                 --run-json "$RESULTS_RUNS_DIR/${run}/run.json"
                 --file "lcm_models/${run}_best.pth"
-                --csv "$csv" --csv-rows "${#NOISE_LEVELS[@]}")
+                --csv "$csv" --csv-rows "$(( 2 * ${#NOISE_LEVELS[@]} ))")
     # The headline grid. A cell exists to produce this CSV, and the CSV is
     # published alongside the record -- so a cell another machine has already
     # pushed is finished work, and nothing downstream needs its checkpoint.
@@ -1395,12 +1492,18 @@ build_mt() {
     STEP_REMOTE_RUN="$run"
     STEP_REMOTE_CSV="$(basename "$csv")"
     STEP_REMOTE_SPEC=(--epochs "$MT_EPOCHS"
-                      --csv-rows "${#NOISE_LEVELS[@]}"
+                      --csv-rows "$(( 2 * ${#NOISE_LEVELS[@]} ))"
                       --expect "fraction=$f"
                       --expect "seed=$s"
                       --expect "data_seed=$DATA_SEED"
                       --expect "noise_levels=${NOISE_LEVELS[*]}"
-                      --expect "entropy_model=$ENTROPY_MODEL")
+                      --expect "encoder=$enc"
+                      --expect "test_examples=$TEST_EXAMPLES")
+    if [[ "$enc" != sonar ]]; then
+        STEP_REMOTE_SPEC+=(--expect "decoder=$(dec_ckpt_for "$enc")"
+                           --expect "pooler=$(enc_ckpt_for "$enc")")
+    fi
+    [[ "$enc" == blt ]] && STEP_REMOTE_SPEC+=(--expect "entropy_model=$ENTROPY_MODEL")
 }
 
 build_baselines() {
@@ -1448,8 +1551,9 @@ build_llama() {
 }
 
 ANALYSIS_SCRIPT=""
+ANALYSIS_ARGS=()
 build_analysis() {
-    CMD=("${UV_RUN[@]}" "$ANALYSIS_SCRIPT")
+    CMD=("${UV_RUN[@]}" "$ANALYSIS_SCRIPT" "${ANALYSIS_ARGS[@]}")
     STEP_ARTIFACTS=()
     # The corpus analyses have no epochs and no single result file to key on;
     # each one resumes per record through its own ResumableJsonl output, so
@@ -1498,38 +1602,70 @@ else
     SKIPPED_STEPS+=("setup:deps (filtered)")
 fi
 
-# --- decoder + pooler ------------------------------------------------------- #
-run_step "decoder" \
-         "BLT byte decoder + pooler ($DECODER_SENTENCES sentences, $DECODER_EPOCHS epochs)" \
-         build_decoder "$BS_DECODER"
+# --- Stage 0: bilingual entropy model ---------------------------------------- #
+run_step "entropy" \
+         "Stage 0 -- bilingual (EN+MR) entropy model ($ENTROPY_TEXTS texts, $ENTROPY_EPOCHS epochs)" \
+         build_entropy
 
-# --- Stage 1: pre-encode BLT embeddings ------------------------------------- #
-for f in "${FRACTIONS[@]}"; do
-    ENCODE_FRACTION="$f"
-    run_step "encode:$f" "Stage 1 -- pre-encode BLT embeddings (fraction $f)" \
-             build_encode "$BS_ENCODE"
+# --- Stage 0b: shared EN/MR concept spaces (BLT, then the BPE twin) ---------- #
+# Bilingual training runs the decoder three times per batch and the encoder on
+# both languages, so it starts at half the monolingual batch size (the OOM
+# retry halves further if needed).
+BS_CONCEPTS=$(( BS_DECODER / 2 > 4 ? BS_DECODER / 2 : 4 ))
+for enc in "${MT_ENCODERS[@]}"; do
+    [[ "$enc" == sonar ]] && continue
+    DEC_ENCODER="$enc"
+    id="decoder"; [[ "$enc" == bpe ]] && id="decoder:bpe"
+    run_step "$id" \
+             "Stage 0b -- shared EN/MR concept space, $enc encoder ($DECODER_SENTENCES pairs, $DECODER_EPOCHS epochs)" \
+             build_decoder "$BS_CONCEPTS"
 done
 
-# --- Stage 2: EN->MR translation grid (headline result) --------------------- #
-if [[ ! -f lcm_models/blt_decoder.pth || ! -f lcm_models/blt_pooler.pth ]] \
-   && (( ! DRY_RUN )) && (( ! LIST_ONLY )) && (( ! PUBLISH_STATE_ONLY )); then
-    warn "lcm_models/blt_decoder.pth or blt_pooler.pth missing -- Stage 2 needs both."
-    warn "Skipping the MT grid; fix the 'decoder' step and re-run."
-    SKIPPED_STEPS+=("mt:* (decoder/pooler missing)")
-else
-    for s in "${SEEDS[@]}"; do
-        for f in "${FRACTIONS[@]}"; do
-            MT_FRACTION="$f"; MT_SEED="$s"
-            run_step "mt:f${f}_s${s}" \
-                     "Stage 2 -- EN->MR MT (fraction $f, seed $s, $MT_EPOCHS epochs, noise ${NOISE_LEVELS[*]})" \
-                     build_mt "$BS_MT"
-        done
+# --- optional: the monolingual next-sentence variant ------------------------- #
+if [[ "${RUN_NEXT_SENTENCE:-0}" == "1" ]]; then
+    for f in "${FRACTIONS[@]}"; do
+        ENCODE_FRACTION="$f"
+        run_step "encode:$f" "Stage 1 -- pre-encode BLT embeddings (fraction $f)" \
+                 build_encode "$BS_ENCODE"
     done
 fi
 
+# --- Stage 2: EN->MR translation grid (headline result + concept baselines) --- #
+if [[ -z "${SONAR_RUN_OVERRIDE:-}" ]]; then
+    SONAR_RUN=(apptainer exec --nv --bind "$REPO_DIR:/workspace" --pwd /workspace
+               "$SONAR_SIF" python -u)
+else
+    read -r -a SONAR_RUN <<< "$SONAR_RUN_OVERRIDE"
+fi
+for enc in "${MT_ENCODERS[@]}"; do
+    if (( ! DRY_RUN )) && (( ! LIST_ONLY )) && (( ! PUBLISH_STATE_ONLY )); then
+        if [[ "$enc" == sonar ]]; then
+            if [[ -z "${SONAR_RUN_OVERRIDE:-}" ]] \
+               && { ! command -v apptainer >/dev/null 2>&1 || [[ ! -f "$SONAR_SIF" ]]; }; then
+                warn "SONAR-LCM needs apptainer and $SONAR_SIF (see apptainer.md) -- skipping its grid."
+                SKIPPED_STEPS+=("mt:sonar:* (no apptainer image)")
+                continue
+            fi
+        elif [[ ! -f "$(dec_ckpt_for "$enc")" || ! -f "$(enc_ckpt_for "$enc")" ]]; then
+            warn "$(dec_ckpt_for "$enc") or $(enc_ckpt_for "$enc") missing -- the $enc MT grid needs both."
+            warn "Skipping it; fix the concept-space step and re-run."
+            SKIPPED_STEPS+=("$(mt_step_id "$enc" '*' '*') (concept space missing)")
+            continue
+        fi
+    fi
+    for s in "${SEEDS[@]}"; do
+        for f in "${FRACTIONS[@]}"; do
+            MT_FRACTION="$f"; MT_SEED="$s"; MT_ENCODER="$enc"
+            run_step "$(mt_step_id "$enc" "$f" "$s")" \
+                     "Stage 2 -- EN->MR MT, $enc (fraction $f, seed $s, $MT_EPOCHS epochs, noise ${NOISE_LEVELS[*]})" \
+                     build_mt "$BS_MT"
+        done
+    done
+done
+
 # --- Stage 3: baselines ----------------------------------------------------- #
 run_step "bench:baselines" \
-         "Stage 3 -- BPE-Transformer + BPE-LCM + SONAR-LCM benchmark grid" \
+         "Stage 3 -- BPE-Transformer (direct seq2seq EN->MR) benchmark grid" \
          build_baselines
 
 if [[ "${RUN_LLAMA:-0}" == "1" ]]; then
@@ -1546,18 +1682,36 @@ else
 fi
 
 # --- Stage 4: linguistic analyses (CPU) ------------------------------------- #
+# The lambda-vs-gain analysis joins per-word fertility classes to per-sentence
+# chrF++ by sentence id, so the audit runs on the MT test references (in test
+# order) and compares BLT-LCM with its BPE twin -- same LCM, same data, same
+# test set, only the tokenizer differs -- at the largest fraction, first seed.
+FERT_DIR=results/mt_test_fertility
+FERT_FRAC=$(frac_num "${FRACTIONS[-1]}")
+FERT_HYP() { echo "lcm_models/lcm_$1_mt_fraction${FERT_FRAC}_s${SEEDS[0]}_hyps_noise0.txt"; }
 ANALYSES=(
-    "analysis:fertility_chrf|lcm_scripts/fertility_chrf_scatter.py"
-    "analysis:fertility_audit|lcm_scripts/fertility_audit.py"
-    "analysis:morpheme_align|morpheme_alignment/morpheme_boundary_alignment.py"
+    "analysis:fertility_audit|lcm_scripts/fertility_audit.py|--corpus_file lcm_models/mt_test_refs.txt --sample_size 0 --out_dir $FERT_DIR"
+    "analysis:fertility_chrf|lcm_scripts/fertility_chrf_scatter.py|--fertility_json $FERT_DIR/fertility_by_class.json --fertility_detail_jsonl $FERT_DIR/fertility_by_class_detail.jsonl --bpe_hyp_file $(FERT_HYP bpe) --blt_hyp_file $(FERT_HYP blt) --ref_file lcm_models/mt_test_refs.txt --out_csv $FERT_DIR/fertility_chrf_delta_by_class.csv --out_plot $FERT_DIR/fertility_chrf_delta_scatter.png --out_summary $FERT_DIR/fertility_chrf_delta_summary.json"
+    # The real entropy model, intra-word gold, tolerance 0, density-matched
+    # baselines, on the MT test references.
+    "analysis:patch_alignment|morpheme_alignment/patch_alignment_eval.py|--entropy_model $ENTROPY_MODEL --corpus_file lcm_models/mt_test_refs.txt --bpe_model $BPE_MODEL --out_json results/patch_alignment/patch_alignment.json"
     "analysis:morpheme_fig2|morpheme_alignment/patch_morpheme_example.py"
-    "analysis:chunk_ablation|fixed_chunk_ablation/fixed_chunk_ablation.py"
-    "analysis:threshold_sweep|sweep_threshold/sweep_entropy_threshold.py"
     "analysis:patch_compression|tokenization_statistics/patch_compression_by_morpheme_class.py"
     "analysis:hindi_sanity|cross_script_sanity/hindi_entropy_sanity.py"
 )
+# Superseded by analysis:patch_alignment: these three score a corpus
+# byte-bigram table, not the entropy model, against gold that includes word
+# boundaries at +-3 bytes. Kept only to reproduce the old figures.
+if [[ "${RUN_LEGACY_ANALYSES:-0}" == "1" ]]; then
+    ANALYSES+=(
+        "analysis:morpheme_align|morpheme_alignment/morpheme_boundary_alignment.py"
+        "analysis:chunk_ablation|fixed_chunk_ablation/fixed_chunk_ablation.py"
+        "analysis:threshold_sweep|sweep_threshold/sweep_entropy_threshold.py"
+    )
+fi
 for entry in "${ANALYSES[@]}"; do
-    id="${entry%%|*}"; script="${entry##*|}"
+    IFS='|' read -r id script extra <<< "$entry"
+    read -r -a ANALYSIS_ARGS <<< "${extra:-}"
     if [[ ! -f "$script" ]] && (( ! DRY_RUN )); then
         warn "$id -- $script not found in this checkout, skipping"
         SKIPPED_STEPS+=("$id (script missing)")

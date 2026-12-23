@@ -1,4 +1,9 @@
-"""
+"""LEGACY -- superseded by morpheme_alignment/patch_alignment_eval.py.
+This script scores a corpus byte-bigram entropy table, not the trained
+ByteEntropyModel that BLT-LCM patches with, against gold that includes word
+boundaries, with a many-to-one +-3-byte match. Its numbers do not describe
+the paper's patcher; do not report them.
+
 Patch boundary vs. morpheme boundary alignment study.
 
 1. Uses all 50K Marathi sentences from the corpus.
