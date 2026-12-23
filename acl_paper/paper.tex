@@ -1,0 +1,306 @@
+% ACL Rolling Review submission (long paper, 8 pages + unlimited references,
+% Limitations and appendices). Compile: latexmk -pdf paper.tex
+% For the camera-ready version, change [review] to [final] and restore authors.
+\documentclass[11pt]{article}
+\usepackage[review]{acl}
+
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\graphicspath{{../morpheme_alignment/}{../results/mt_test_fertility/}{./figures/}}
+
+% Every value that depends on the reruns is marked, so nothing unmeasured
+% survives into the submission. `grep -n "pending\\|\\nr\\|TODO" paper.tex` must be empty
+% before submitting.
+\newcommand{\pending}[1][]{\textcolor{red}{[pending#1]}}
+\newcommand{\nr}{\textcolor{red}{00.0}}  % table cell awaiting a result
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\blt}{BLT-LCM}
+\newcommand{\twin}{BPE-twin}
+
+\title{Byte-Patch Concepts: Tokenization-Free Concept Encoding\\for English--Marathi Concept-Level Translation}
+
+\author{Anonymous ACL submission}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Large Concept Models (LCMs) reason over sentence embeddings instead of tokens, but the encoder that produces those embeddings, SONAR, is itself a subword model and inherits subword fragmentation of morphologically rich, non-Latin-script languages. We ask whether a tokenization-free concept encoder helps. \blt{} replaces SONAR with a byte-level encoder in the style of the Byte Latent Transformer: a frozen byte entropy model places patch boundaries, and patch representations pooled from byte hidden states are aggregated into a sentence concept. English and Marathi are encoded into one concept space, trained with reconstruction in both languages, a translation objective and a contrastive alignment loss, and a byte decoder renders predicted concepts as Marathi. On English$\rightarrow$Marathi translation, we compare against a controlled \twin{}, identical except that it reads SentencePiece tokens, against SONAR-LCM, and against a subword Transformer, on a fixed held-out test set across three training-data fractions, three seeds and three source-noise levels. \pending[: headline result]. An alignment study with density-matched baselines shows that entropy patches \pending[: do / do not] find intra-word morpheme boundaries more often than chance, and a per-class analysis tests whether gains grow with morpheme fertility.
+\end{abstract}
+
+\section{Introduction}
+
+Large Concept Models \citep[LCMs;][]{barrault2024lcm} model language one sentence at a time: a frozen encoder maps each sentence to a fixed-size embedding, a Transformer predicts the next embedding, and a frozen decoder turns it back into text. The encoder they rely on, SONAR \citep{duquenne2023sonar}, is a subword model, so the concept space is built on top of a subword segmentation. For agglutinative languages written in non-Latin scripts, subword vocabularies fragment words in ways that track corpus frequency rather than morphology \citep{rust2021tokenizer,hofmann2021superbizarre}, and they spend several times more tokens per sentence than on English \citep{petrov2023unfairness,ahia2023cost}.
+
+Byte-level models remove the vocabulary altogether \citep{xue2022byt5,clark2022canine}, and the Byte Latent Transformer \citep[BLT;][]{pagnoni2024blt} makes this efficient by grouping bytes into variable-length patches wherever a small byte language model is uncertain about the next byte. In an agglutinative language, uncertainty might be expected to rise at morpheme onsets, which would make entropy patches a vocabulary-free approximation of morphological segmentation.
+
+We test whether such patches give a better concept space for translation into Marathi, an Indo-Aryan language with agglutinative noun and verb morphology, written in Devanagari. Our contributions are:
+
+\begin{itemize}
+\item \blt{}, a byte-patch concept encoder that encodes English and Marathi into one concept space, trained with bilingual reconstruction, translation and contrastive alignment (\S\ref{sec:model}), with a generative byte decoder.
+\item A controlled comparison: a \twin{} that differs from \blt{} only in its input units, alongside SONAR-LCM and a subword Transformer, all scored on one fixed test set with seeds, noise levels and paired significance tests (\S\ref{sec:setup}).
+\item An evaluation protocol for patch--morpheme alignment that separates morpheme from word boundaries, uses exact one-to-one matching, and compares against baselines with the same number of boundaries (\S\ref{sec:alignment}). Earlier protocols with tolerance windows and word boundaries in the gold set can score a random segmenter close to a real one.
+\item A per-class test of a fertility scaling hypothesis relating the encoder advantage to the number of morphemes per word (\S\ref{sec:theory}).
+\end{itemize}
+
+\section{Related Work}
+
+\paragraph{Concept models and sentence embeddings.}
+Multilingual sentence encoders such as LASER \citep{artetxe2019laser}, LaBSE \citep{feng2022labse} and SONAR \citep{duquenne2023sonar} map translations to nearby vectors; SONAR adds a decoder, which makes its space generative. LCMs \citep{barrault2024lcm} predict in this space with MSE regression, diffusion or quantized variants. All of these use subword input; we keep the LCM and change the encoder.
+
+\paragraph{Tokenization-free models.}
+ByT5 \citep{xue2022byt5} and CANINE \citep{clark2022canine} operate on bytes or characters at a fixed rate; MEGABYTE \citep{yu2023megabyte} groups bytes into fixed-size patches; BLT \citep{pagnoni2024blt} uses entropy-driven variable-length patches and pools byte states into patches with cross-attention. We use BLT's patching and pooling to build sentence concepts rather than a language model.
+
+\paragraph{Tokenization and morphology.}
+BPE \citep{sennrich2016bpe} and unigram/BPE SentencePiece models \citep{kudo2018sentencepiece} are frequency driven; segmentations that respect morphology help models interpret complex words \citep{bostrom2020bpe,hofmann2021superbizarre}, and multilingual tokenizers are less efficient and less effective for many non-English languages \citep{rust2021tokenizer,petrov2023unfairness,ahia2023cost}. Strong English--Marathi systems exist \citep{nllb2022,gala2023indictrans2}; we do not aim to beat them, but to isolate the effect of the concept encoder's input units.
+
+\section{Model}
+\label{sec:model}
+
+\begin{figure*}[t]
+  \centering
+  \resizebox{0.92\linewidth}{!}{%
+  \begin{tikzpicture}[
+    font=\small,
+    box/.style={draw, rounded corners, minimum height=9mm, minimum width=19mm, align=center, inner sep=3pt},
+    frozen/.style={box, fill=gray!15},
+    train/.style={box, fill=cyan!12},
+    io/.style={align=center, font=\small\itshape},
+    ar/.style={-{Latex[length=2mm]}, thick},
+    dar/.style={-{Latex[length=2mm]}, thick, dashed},
+  ]
+    \node[io]     (bytes) at (0,0)    {English\\bytes};
+    \node[frozen] (ent)   at (3,1.7)  {Entropy model\\(EN+MR, frozen)};
+    \node[train]  (enc)   at (3,0)    {Local byte\\encoder};
+    \node[train]  (pool)  at (6.2,0)  {Cross-attn\\patch pooling};
+    \node[train]  (lat)   at (9.4,0)  {Latent\\Transformer};
+    \node[box]    (zsrc)  at (12.4,0) {$z_{\text{en}}$};
+    \node[train]  (lcm)   at (12.4,-2.2) {LCM};
+    \node[box]    (ztgt)  at (9.4,-2.2)  {$\hat z_{\text{mr}}$};
+    \node[train]  (dec)   at (6.2,-2.2)  {Byte decoder\\$+$ language emb.};
+    \node[io]     (out)   at (3,-2.2)    {Marathi\\text};
+    \draw[ar] (bytes) -- (enc);
+    \draw[ar] (bytes) |- (ent);
+    \draw[ar] (enc) -- (pool);
+    \draw[dar] (ent.east) -| node[pos=0.75, right, align=left, font=\footnotesize]{patch\\boundaries} (pool.north);
+    \draw[ar] (pool) -- (lat);
+    \draw[ar] (lat) -- (zsrc);
+    \draw[ar] (zsrc) -- (lcm);
+    \draw[ar] (lcm) -- (ztgt);
+    \draw[ar] (ztgt) -- (dec);
+    \draw[ar] (dec) -- (out);
+    \draw[ar, dotted, gray] (zsrc.south west) to[out=-150, in=20] node[pos=0.45, above, sloped, font=\footnotesize, text=gray]{direct ablation (no LCM)} (dec.north east);
+  \end{tikzpicture}}
+  \caption{\blt{} at inference. Bytes are patched by a frozen entropy model; a local byte encoder, cross-attention pooling and a latent Transformer produce a 1024-d concept. The LCM maps the English concept to a Marathi concept, and a byte decoder conditioned on a target-language embedding generates Marathi. The encoder and decoder are trained first, as a shared English--Marathi concept space (\S\ref{sec:space}); the LCM is trained on concepts from the frozen encoder. The \twin{} replaces the entropy model and byte encoder with SentencePiece tokens and a token embedding, and keeps everything else.}
+  \label{fig:arch}
+\end{figure*}
+
+\paragraph{Entropy patching.}
+Text is encoded as UTF-8 bytes. A small causal byte Transformer (4 layers, width 256) is trained for next-byte prediction on English and Marathi and is then frozen; it is used only to place boundaries. As in BLT \citep{pagnoni2024blt}, a patch starts at byte $k$ when the entropy of the model's prediction for byte $k$ exceeds a global threshold $\tau$; we use BLT's default $\tau=1.335$ and report a sweep in \S\ref{sec:alignment}.
+
+\paragraph{Concept encoder.}
+A one-layer local byte encoder (width 256, hashed byte $n$-gram embeddings as in BLT) computes contextual byte states over the whole sentence. For each patch, a Perceiver-style cross-attention \citep{jaegle2021perceiver} pools that patch's byte states into one vector, whose query is initialised from the patch mean. A 4-layer latent Transformer runs over the patch sequence, and the sentence concept $z \in \mathbb{R}^{1024}$ is the average of the last and the mean patch state.
+
+\paragraph{Byte decoder.}
+An autoregressive byte Transformer (4 layers, width 512) cross-attends to 8 memory slots projected from $z$ and to a learned target-language embedding added to its inputs. Decoding is greedy.
+
+\subsection{A shared English--Marathi concept space}
+\label{sec:space}
+
+A concept encoder trained only to reconstruct Marathi gives no reason for an English sentence to land near its Marathi translation, and an LCM cannot bridge the gap from one example per sentence. In a first version of this system, trained on Marathi reconstruction alone, the decoder ignored its concept entirely (posterior collapse, \citealp{bowman2016generating}): translations scored about 9 chrF++ for every data fraction and noise level. Following SONAR, we train the encoder $E$ and decoder $D$ jointly on parallel pairs $(x, y)$ with
+\begin{align*}
+\mathcal{L} ={}& \mathrm{CE}\big(D(z_y, \mathrm{mr}), y\big) + \mathrm{CE}\big(D(z_x, \mathrm{en}), x\big) \\
+ &+ \mathrm{CE}\big(D(z_x, \mathrm{mr}), y\big) + \mathrm{NCE}(z_x, z_y),
+\end{align*}
+with $z_x = E(x)$ and $z_y = E(y)$,
+i.e.\ reconstruction in both languages, translation from the English concept, and a symmetric in-batch InfoNCE loss \citep{oord2018cpc} with temperature 0.05. To keep the decoder from bypassing the concept, its teacher-forced inputs are dropped with probability 0.3. Checkpoints are selected on held-out Marathi reconstruction plus English$\rightarrow$Marathi chrF++ on the dev set, and a run is rejected if reconstruction chrF++ is below 50.
+
+\paragraph{LCM.}
+We use the MSE Base-LCM architecture \citep{barrault2024lcm} (pre-net, 12 Transformer layers of width 2048, post-net), applied to a single source concept and trained to predict the target concept with MSE plus an InfoNCE term (weight 0.5). The contrastive term penalises predicting the mean concept, which MSE alone allows.
+
+\section{Experimental Setup}
+\label{sec:setup}
+
+\paragraph{Data.}
+We use the BhashaSetu English--Marathi parallel corpus \citep{bhashasetu} (\pending[: size] pairs). After a seeded shuffle we hold out 1{,}000 pairs for test and 1{,}000 for development; training pairs whose English or Marathi side appears in either held-out set are removed (\pending[: N] pairs). Training sets are the first 25\%, 50\% and 80\% of the remaining pool, so smaller sets are subsets of larger ones, and every system and fraction is scored on the same test set. The concept spaces are trained once, on 300k pairs from the same pool.
+
+\paragraph{Systems.}
+\textbf{\blt{}} is described above. \textbf{\twin{}} replaces the entropy model and byte encoder with a 16k SentencePiece BPE model \citep{kudo2018sentencepiece} trained on the same English and Marathi text, a token embedding and one Transformer layer, and keeps the latent Transformer, pooling, decoder, losses, LCM, data and selection rule. It isolates the effect of input units. \textbf{SONAR-LCM} uses the released SONAR text encoder and decoder \citep{duquenne2023sonar} with the same LCM; it reflects large-scale pretraining and is a reference point rather than a controlled comparison. \textbf{BPE-Transformer} is a subword encoder--decoder Transformer \citep{vaswani2017attention} trained on the same pairs. For each concept encoder we also report a \textbf{direct} ablation that decodes the English concept straight into Marathi with no LCM, which measures what the LCM adds.
+
+\paragraph{Evaluation.}
+We report chrF++ \citep{popovic2017chrfpp}, BLEU \citep{papineni2002bleu} and TER \citep{snover2006ter} with sacreBLEU \citep{post2018sacrebleu}, and COMET-22 \citep{rei2022comet22}. chrF++ is our primary metric, since word-level BLEU penalises agglutinative output heavily. Every cell is run with three seeds; we report means and standard deviations and test differences with paired bootstrap resampling \citep{koehn2004significance}. For robustness, 10\% or 20\% of the non-space source characters are replaced with random characters (for the English source these are ASCII substitutions), and the noised test set is decoded with models trained on clean data.
+
+\section{Results}
+\label{sec:results}
+
+\begin{table*}[t]
+\centering
+\small
+\begin{tabular}{lcccccc}
+\toprule
+& \multicolumn{2}{c}{25\%} & \multicolumn{2}{c}{50\%} & \multicolumn{2}{c}{80\%} \\
+\cmidrule(lr){2-3}\cmidrule(lr){4-5}\cmidrule(lr){6-7}
+System & chrF++ & COMET & chrF++ & COMET & chrF++ & COMET \\
+\midrule
+BPE-Transformer & \nr & \nr & \nr & \nr & \nr & \nr \\
+SONAR-LCM       & \nr & \nr & \nr & \nr & \nr & \nr \\
+\twin{}         & \nr & \nr & \nr & \nr & \nr & \nr \\
+\blt{}          & \nr & \nr & \nr & \nr & \nr & \nr \\
+\midrule
+SONAR direct    & \nr & \nr & \nr & \nr & \nr & \nr \\
+\twin{} direct  & \nr & \nr & \nr & \nr & \nr & \nr \\
+\blt{} direct   & \nr & \nr & \nr & \nr & \nr & \nr \\
+\bottomrule
+\end{tabular}
+\caption{English$\rightarrow$Marathi translation on the fixed BhashaSetu test set (1{,}000 sentences), mean $\pm$ s.d.\ over three seeds. ``Direct'' decodes the English concept without the LCM. $^\dagger$: significantly different from \twin{} (paired bootstrap, $p<0.05$). BLEU and TER are in Appendix~\ref{app:full}.}
+\label{tab:main}
+\end{table*}
+
+\paragraph{Translation quality.}
+Table~\ref{tab:main} \pending[: main finding: BLT-LCM vs. BPE-twin at each fraction; whether the gap is largest at 25\%; where SONAR-LCM and the BPE-Transformer sit; LCM vs. direct].
+
+\paragraph{Concept spaces.}
+Before any LCM training, the two concept spaces reach \pending{} (\blt{}) and \pending{} (\twin{}) Marathi reconstruction chrF++, \pending{} and \pending{} direct English$\rightarrow$Marathi chrF++, and \pending{} and \pending{} English--Marathi retrieval accuracy within a batch of 64 dev pairs.
+
+\begin{table}[t]
+\centering
+\small
+\begin{tabular}{lccc}
+\toprule
+System & clean & 10\% & 20\% \\
+\midrule
+BPE-Transformer & \nr & \nr & \nr \\
+SONAR-LCM       & \nr & \nr & \nr \\
+\twin{}         & \nr & \nr & \nr \\
+\blt{}          & \nr & \nr & \nr \\
+\bottomrule
+\end{tabular}
+\caption{chrF++ under source character noise (80\% training data, mean of three seeds).}
+\label{tab:noise}
+\end{table}
+
+\paragraph{Robustness.}
+Table~\ref{tab:noise} \pending[: relative chrF++ drop at 10\% and 20\% noise for byte vs. subword input].
+
+\section{Do Entropy Patches Find Morphemes?}
+\label{sec:alignment}
+
+\paragraph{Protocol.}
+Gold boundaries come from the Indic NLP unsupervised morphological analyzer \citep{kunchukuttan2020indicnlp}, run on the Marathi test references. We score only \emph{intra-word} morpheme boundaries; word boundaries are reported separately, because any segmenter finds the position after a space. A prediction counts only if it falls on a gold boundary (tolerance 0, one-to-one matching); $\pm 3$ bytes, one Devanagari code point, is in the appendix. The entropy model's surprise at a Devanagari character sits on its third byte (the first two are almost always \texttt{E0 A4} or \texttt{E0 A5}), so raw patch starts fall inside characters; we map each start to the character that contains it. Baselines place exactly as many intra-word boundaries per sentence as the patcher, at code-point starts, either evenly spaced or uniformly at random (mean of five draws). We also score fixed 4- and 8-byte chunks and the \twin{}'s piece boundaries, and give 95\% bootstrap intervals for the F1 gap between the patcher and each matched baseline.
+
+\begin{table}[t]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lcccc}
+\toprule
+Segmenter & P & R & F1 & bnd./B \\
+\midrule
+Entropy ($\tau=1.335$) & \nr & \nr & \nr & \nr \\
+Even stride (matched)  & \nr & \nr & \nr & \nr \\
+Random (matched)       & \nr & \nr & \nr & \nr \\
+Fixed 4 bytes          & \nr & \nr & \nr & \nr \\
+Fixed 8 bytes          & \nr & \nr & \nr & \nr \\
+\twin{} (16k BPE)      & \nr & \nr & \nr & \nr \\
+\bottomrule
+\end{tabular}
+\caption{Intra-word morpheme boundary detection on the test references, tolerance 0. Entropy $-$ random F1: \pending{} (95\% CI \pending).}
+\label{tab:align}
+\end{table}
+
+\paragraph{Findings.}
+Table~\ref{tab:align} \pending[: whether entropy beats matched random/stride, and by how much]. Mean patch length at $\tau=1.335$ is \pending{} bytes, \pending[: comparable to a word / shorter]; the threshold sweep is in Appendix~\ref{app:sweep}. \pending[: word-boundary recall].
+
+\section{Fertility and the Encoder Gap}
+\label{sec:theory}
+
+Let a word $w$ have fertility $\lambda$ (morphemes per word) and let $m(w)$ be the number of segments that straddle a morpheme boundary. If encoding error grows with $m(w)$, a subword vocabulary fitted to frequency gives $m_{\mathrm{BPE}}(w)=\Theta(\lambda)$, and entropy boundaries track morphemes to a degree $\alpha \in [0,1]$, so that $m_{\mathrm{BLT}}(w)=\Theta(\lambda^{1-\alpha})$, then
+\[
+E_{\mathrm{BLT}}(w) / E_{\mathrm{BPE}}(w) = \Theta(\lambda^{-\alpha}).
+\]
+This is a scaling heuristic under strong assumptions, not a theorem; $\alpha$ is an empirical quantity, and $\alpha=0$ predicts no advantage. We test its one observable consequence: the per-sentence chrF++ gain of \blt{} over the \twin{} should increase with the fertility of the morpheme classes a sentence contains. We tag test-reference words by class (nominal case marking, verb inflection, compounds, postpositions) and estimate $\lambda$ per class.
+
+\pending[: per-class $\lambda$, per-class chrF++ gain, rank correlation with CI, and whether the prediction holds.]
+
+\section{Discussion}
+
+\pending[: what the results mean for the tokenization-bias hypothesis; which part of the gain comes from bilingual training vs. input units (BPE-twin comparison); what the LCM adds over direct decoding; how SONAR-LCM's pretraining advantage compares].
+
+\section{Conclusion}
+
+We introduced \blt{}, a byte-patch concept encoder for Large Concept Models, and compared it with a subword twin that differs only in its input units, on English$\rightarrow$Marathi translation with a fixed test set, seeds and significance tests. \pending[: one-sentence answer]. We also showed that alignment between patches and morphemes has to be measured against density-matched baselines at exact match; under the looser protocols common in this setting, chance segmenters score almost as well as real ones.
+
+\section*{Limitations}
+
+\textbf{One language pair and one direction.} We study English$\rightarrow$Marathi only. Marathi is agglutinative but has a moderate morpheme inventory compared with, for example, Dravidian or Turkic languages, and we cannot say whether the findings carry over to them or to other scripts.
+
+\textbf{Scale.} All concept models are small and trained on at most a few hundred thousand pairs; the comparison with SONAR-LCM therefore mixes encoder design with orders of magnitude more pretraining, and our absolute scores are far below dedicated systems such as IndicTrans2 or NLLB. The controlled comparison is \blt{} vs.\ the \twin{}.
+
+\textbf{Gold morphology.} The alignment study and the fertility classes rely on an unsupervised morphological analyzer, whose errors propagate into both. Words for which its analysis does not reproduce the surface form are excluded from the gold set.
+
+\textbf{Evaluation.} Test references come from the same corpus as training data, so the test set is in-domain. Automatic metrics, including COMET, are less reliable for Marathi than for high-resource languages, and we performed no human evaluation. The noise model is synthetic character substitution and does not represent real user errors.
+
+\textbf{Theory.} The fertility argument is a heuristic under stated assumptions, and we test only one of its consequences.
+
+\textbf{Single-concept LCM.} We translate one sentence at a time, so the LCM sees a single source concept and its document-level modelling is not exercised.
+
+\section*{Ethics Statement}
+
+The corpus is a publicly available parallel corpus; we did not collect new data or involve human participants. Machine translation into a lower-resource language can spread errors to readers who cannot check the source, and the systems here are research prototypes that should not be deployed. All models were trained on \pending[: GPU type and total GPU-hours]. Code and configuration are released at an anonymous repository for review: \todo{anonymous code URL}.
+
+\bibliography{references}
+
+\appendix
+
+\section{Full Results}
+\label{app:full}
+\pending[: BLEU, chrF++, TER, COMET for every system, fraction, seed and noise level; significance matrix.]
+
+\section{Threshold Sweep and Tolerance}
+\label{app:sweep}
+\pending[: P/R/F1 and mean patch length for $\tau \in \{0.5, 1.0, 1.335, 1.5, 2.0, 2.5\}$ at tolerance 0 and $\pm3$ bytes.]
+
+\section{Hyperparameters}
+\label{app:hparams}
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{ll}
+\toprule
+Entropy model & 4 layers, width 256, \\
+ & 3 epochs, EN+MR \\
+Patch threshold $\tau$ & 1.335 (global) \\
+Local encoder & 1 layer, width 256, \\
+ & hashed $n$-grams \\
+Latent Transformer & 4 layers, concept dim 1024 \\
+Byte decoder & 4 layers, width 512, \\
+ & 8 memory slots \\
+Dec.\ input dropout & 0.3 \\
+Concept training & 300k pairs, 10 epochs, \\
+ & lr $3\cdot10^{-4}$ \\
+InfoNCE temperature & 0.05 \\
+LCM & 12 layers, width 2048, \\
+ & 16 heads \\
+LCM training & 3 epochs, lr $10^{-4}$, \\
+ & InfoNCE weight 0.5 \\
+\twin{} vocab. & 16k SentencePiece BPE \\
+Seeds & 42, 43, 44 \\
+\bottomrule
+\end{tabular}
+\caption{Hyperparameters shared by \blt{} and the \twin{} unless stated.}
+\end{table}
+
+\end{document}
